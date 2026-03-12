@@ -9,5 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 chat-backend = { path = "../chat-backend" }
-iocraft = "0.7"
+iocraft = { git = "https://github.com/ccbrown/iocraft", features = ["unstable-output-streams"] }
+crossterm = "0.29"
 smol = "2.0"

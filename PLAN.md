@@ -61,45 +61,23 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ---
 
-## Phase 2.5: Scrollback History Replay
+## Phase 2.5: Scrollback History Replay (COMPLETE)
 
 **Goal**: Preserve frozen chat history when iocraft clears the terminal scrollback
 
-### Problem
+### Implementation
 
-When the interactive viewport (the `render_loop` region) grows taller than the terminal screen — e.g. because the user expanded tool call details with Ctrl+O — iocraft must clear the entire terminal scrollback to reposition its viewport. This wipes out all previously frozen `.print()` output, so the user loses their conversation history above the current interaction.
-
-Chat clients built on Ink solve this with a `<Static>` component that replays frozen history after the clear. iocraft has no equivalent, and we don't want to fork it or wait for an upstream feature.
-
-### References
-
-- [iocraft terminal.rs source](https://raw.githubusercontent.com/ccbrown/iocraft/refs/heads/main/packages/iocraft/src/terminal.rs)
-
-### Approach: Wrapped stdout interception
-
-When creating the iocraft `Terminal`, we can pass a custom stdout wrapper instead of raw stdout. This wrapper monitors the byte stream for iocraft's scrollback-clearing sequence:
-
-```
-terminal::Clear(ClearType::All)
-terminal::Clear(ClearType::Purge)
-cursor::MoveTo(0, 0)
-```
-
-When detected, the wrapper inserts the accumulated static history (a `Vec<String>` of previously printed output) immediately after the clear sequence, before iocraft draws its viewport. This effectively replays the frozen conversation so the user sees continuous history with natural terminal scrolling.
-
-### Tasks
-
-- [ ] Build a stdout wrapper struct implementing `Write`
-  - [ ] Buffer output and scan for the clear+purge+moveto sequence
-  - [ ] On detection: write the sequence, then write all accumulated history lines, then continue with remaining output
-  - [ ] Pass through all other output unchanged
-- [ ] Integrate with the chat loop
-  - [ ] Create the wrapper before constructing iocraft's `Terminal`
-  - [ ] After each `.print()` call that freezes output, append the printed content to the history vector
-  - [ ] Share the history vector between the wrapper and the main loop (e.g. `Rc<RefCell<Vec<String>>>` or similar)
-- [ ] Determine the exact byte sequence iocraft emits for the clear
-  - [ ] Inspect iocraft source or capture output to confirm the exact ANSI escape codes
-- [ ] Test with tall expanded tool calls that exceed screen height
+- [x] Switch iocraft to git `main` with `unstable-output-streams` feature for custom stdout via `render_loop().stdout(writer)`
+- [x] Build `InterceptingWriter` (`stdout_interceptor.rs`)
+  - [x] Wraps stdout, scans byte stream for clear sequence `\x1b[2J\x1b[3J\x1b[1;1H`
+  - [x] On detection: writes clear, replays accumulated history, then continues
+  - [x] Handles sequence spanning write boundaries via small pending buffer
+- [x] Build `print_and_record()` helper
+  - [x] Renders element at terminal width via `ElementExt::render()` + `Canvas::write_ansi()`
+  - [x] Writes ANSI output to both stdout and shared `History` buffer (`Arc<Mutex<Vec<u8>>>`)
+- [x] Integrate with chat loop
+  - [x] All `.print()` calls replaced with `print_and_record()`
+  - [x] `InterceptingWriter` passed to `render_loop().stdout()` for both input and chat turn components
 
 **Success Criteria**: Expanding tool calls past the screen height no longer loses conversation history; the user sees their full chat scrollback after iocraft clears and redraws
 
@@ -221,8 +199,8 @@ When detected, the wrapper inserts the accumulated static history (a `Vec<String
 
 ## Current Status
 
-**Active Phase**: Phase 2.5 - Scrollback History Replay
-**Next Milestone**: Wrap stdout to intercept iocraft's scrollback clear and replay frozen chat history
+**Active Phase**: Phase 2.5 complete
+**Next Milestone**: Phase 3 - Tool Approval Flow
 
 ### Key Technical Decisions
 
