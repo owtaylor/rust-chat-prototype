@@ -34,12 +34,6 @@ Phased approach to building the TUI chat prototype, starting with core functiona
   - [x] Send user messages to backend
   - [x] Display assistant responses
 
-### Remaining Phase 1 Work
-
-- [ ] Multi-line text input (TextInput supports multiline mode)
-- [ ] Cursor movement (arrows, home/end) within input
-- [ ] Ctrl+L to clear screen
-
 **Success Criteria**: Can type messages, see canned responses appear inline, previous interactions freeze in terminal backlog
 
 ---
@@ -168,6 +162,13 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ---
 
+## Future Enhancements (Deferred)
+
+- [ ] Multi-line text input (iocraft's multiline is fixed-height; needs custom or hacky solution)
+- [ ] Cursor movement (arrows, home/end) within input
+
+---
+
 ## Non-Goals / Out of Scope
 
 - Real LLM API integration
@@ -181,8 +182,8 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ## Current Status
 
-**Active Phase**: Phase 1 - Foundation (mostly complete)
-**Next Milestone**: Complete remaining Phase 1 items (multi-line input, cursor movement), then move to Phase 2 (tool calling UI)
+**Active Phase**: Phase 2 - Tool Calling UI
+**Next Milestone**: Extend backend with tool call types and build inline tool display with Ctrl+O expansion
 
 ### Key Technical Decisions
 

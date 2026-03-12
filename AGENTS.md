@@ -113,7 +113,15 @@ cargo check
 
 # Format code
 cargo fmt
+
+# Lint
+cargo clippy
 ```
+
+### Before Finishing a Task
+- Run `cargo fmt` to format all code
+- Run `cargo clippy` and fix any warnings
+- Run `cargo test` to ensure nothing is broken
 
 ## Key Files to Reference
 

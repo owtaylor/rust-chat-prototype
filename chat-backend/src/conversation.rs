@@ -8,18 +8,54 @@ pub enum MessageType {
     System,
 }
 
+/// A tool call made by the assistant
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub tool_name: String,
+    pub arguments: String, // JSON-formatted string
+}
+
+/// A single item in an assistant's response
+#[derive(Debug, Clone)]
+pub enum ResponseItem {
+    Text(String),
+    ToolUse { call: ToolCall, result: String },
+}
+
+/// Content of a message — plain text for user/system, structured for assistant
+#[derive(Debug, Clone)]
+pub enum MessageContent {
+    Text(String),
+    Response(Vec<ResponseItem>),
+}
+
 /// A single message in the conversation
 #[derive(Debug, Clone)]
 pub struct Message {
     pub message_type: MessageType,
-    pub content: String,
+    pub content: MessageContent,
 }
 
 impl Message {
     pub fn new(message_type: MessageType, content: String) -> Self {
         Self {
             message_type,
-            content,
+            content: MessageContent::Text(content),
+        }
+    }
+
+    pub fn new_response(response: Vec<ResponseItem>) -> Self {
+        Self {
+            message_type: MessageType::Assistant,
+            content: MessageContent::Response(response),
+        }
+    }
+
+    /// Get the text content for user/system messages. Returns empty string for response messages.
+    pub fn text(&self) -> &str {
+        match &self.content {
+            MessageContent::Text(s) => s,
+            MessageContent::Response(_) => "",
         }
     }
 }
@@ -37,24 +73,23 @@ impl Conversation {
         }
     }
 
-    /// Add a message to the conversation
+    /// Add a text message to the conversation
     pub fn add_message(&mut self, message_type: MessageType, content: String) {
         self.messages.push(Message::new(message_type, content));
     }
 
     /// Send a user message and get an assistant response
     ///
-    /// This is the main interaction method - it adds the user message
-    /// to history and generates a mock assistant response.
-    pub fn send_message(&mut self, user_input: String) -> String {
+    /// Returns a Vec<ResponseItem> which may contain text and/or tool calls.
+    pub fn send_message(&mut self, user_input: String) -> Vec<ResponseItem> {
         // Add user message to history
-        self.add_message(MessageType::User, user_input.clone());
+        self.add_message(MessageType::User, user_input);
 
         // Generate mock response based on conversation history
         let response = mock_responses::generate_response(&self.messages);
 
         // Add assistant response to history
-        self.add_message(MessageType::Assistant, response.clone());
+        self.messages.push(Message::new_response(response.clone()));
 
         response
     }
