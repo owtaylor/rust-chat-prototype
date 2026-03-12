@@ -1,0 +1,13 @@
+[package]
+name = "chat-tui-iocraft"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "chat"
+path = "src/main.rs"
+
+[dependencies]
+chat-backend = { path = "../chat-backend" }
+iocraft = "0.7"
+smol = "2.0"

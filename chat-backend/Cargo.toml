@@ -1,0 +1,10 @@
+[package]
+name = "chat-backend"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "chat_backend"
+path = "src/lib.rs"
+
+[dependencies]

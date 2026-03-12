@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "chat-backend",
+    "chat-tui-iocraft",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Chat Prototype Contributors"]
+
+[workspace.dependencies]
