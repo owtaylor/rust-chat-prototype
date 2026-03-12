@@ -38,31 +38,70 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ---
 
-## Phase 2: Tool Calling UI
+## Phase 2: Tool Calling UI (COMPLETE)
 
 **Goal**: Display tool calls and results inline with Ctrl+O expansion
 
 ### Tasks
 
-- [ ] Extend backend for tools
-  - [ ] Define `ToolCall` and `ToolResult` message types
-  - [ ] Create a few predefined mock tools (read_file, search_web, calculate)
-  - [ ] Mock backend logic to occasionally respond with tool calls
-  - [ ] Generate mock tool results
+- [x] Extend backend for tools
+  - [x] Define `ToolCall`, `ResponseItem`, `MessageContent` types
+  - [x] Create predefined mock tools (read_file, search_web, calculator, write_file, run_command)
+  - [x] Mock backend triggers tool calls on keywords (file/read, search/find, calculate/math, refactor/fix)
+  - [x] Multi-step tool sequences (refactor: read → write → run_command)
 
-- [ ] Enhance inline UI to display tools
-  - [ ] Design compact inline representation for tool calls
-    - [ ] Tool name and status with color coding
-    - [ ] Collapsed view: `🔧 read_file(...) [pending]`
-    - [ ] Expanded view shows full arguments with syntax highlighting
-  - [ ] Implement Ctrl+O global toggle:
-    - [ ] Ctrl+O switches between collapsed/expanded view
-    - [ ] Expansion state maintained until next user prompt
-    - [ ] Works regardless of what else is happening
-  - [ ] Display tool results inline with syntax highlighting
-  - [ ] Handle multi-step tool call sequences without cluttering output
+- [x] Enhance inline UI to display tools
+  - [x] Collapsed view: `🔧 tool_name(…) ✓`
+  - [x] Expanded view: tool name + full arguments + result
+  - [x] Ctrl+O global toggle between collapsed/expanded
+  - [x] ChatTurn component combines response display + input in single render_loop
+  - [x] Expansion state captured on submit and used for frozen output
 
 **Success Criteria**: Can see tool calls appear inline, toggle expansion globally with Ctrl+O, see results, all scrolls into backlog
+
+---
+
+## Phase 2.5: Scrollback History Replay
+
+**Goal**: Preserve frozen chat history when iocraft clears the terminal scrollback
+
+### Problem
+
+When the interactive viewport (the `render_loop` region) grows taller than the terminal screen — e.g. because the user expanded tool call details with Ctrl+O — iocraft must clear the entire terminal scrollback to reposition its viewport. This wipes out all previously frozen `.print()` output, so the user loses their conversation history above the current interaction.
+
+Chat clients built on Ink solve this with a `<Static>` component that replays frozen history after the clear. iocraft has no equivalent, and we don't want to fork it or wait for an upstream feature.
+
+### References
+
+- [iocraft terminal.rs source](https://raw.githubusercontent.com/ccbrown/iocraft/refs/heads/main/packages/iocraft/src/terminal.rs)
+
+### Approach: Wrapped stdout interception
+
+When creating the iocraft `Terminal`, we can pass a custom stdout wrapper instead of raw stdout. This wrapper monitors the byte stream for iocraft's scrollback-clearing sequence:
+
+```
+terminal::Clear(ClearType::All)
+terminal::Clear(ClearType::Purge)
+cursor::MoveTo(0, 0)
+```
+
+When detected, the wrapper inserts the accumulated static history (a `Vec<String>` of previously printed output) immediately after the clear sequence, before iocraft draws its viewport. This effectively replays the frozen conversation so the user sees continuous history with natural terminal scrolling.
+
+### Tasks
+
+- [ ] Build a stdout wrapper struct implementing `Write`
+  - [ ] Buffer output and scan for the clear+purge+moveto sequence
+  - [ ] On detection: write the sequence, then write all accumulated history lines, then continue with remaining output
+  - [ ] Pass through all other output unchanged
+- [ ] Integrate with the chat loop
+  - [ ] Create the wrapper before constructing iocraft's `Terminal`
+  - [ ] After each `.print()` call that freezes output, append the printed content to the history vector
+  - [ ] Share the history vector between the wrapper and the main loop (e.g. `Rc<RefCell<Vec<String>>>` or similar)
+- [ ] Determine the exact byte sequence iocraft emits for the clear
+  - [ ] Inspect iocraft source or capture output to confirm the exact ANSI escape codes
+- [ ] Test with tall expanded tool calls that exceed screen height
+
+**Success Criteria**: Expanding tool calls past the screen height no longer loses conversation history; the user sees their full chat scrollback after iocraft clears and redraws
 
 ---
 
@@ -182,8 +221,8 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ## Current Status
 
-**Active Phase**: Phase 2 - Tool Calling UI
-**Next Milestone**: Extend backend with tool call types and build inline tool display with Ctrl+O expansion
+**Active Phase**: Phase 2.5 - Scrollback History Replay
+**Next Milestone**: Wrap stdout to intercept iocraft's scrollback clear and replay frozen chat history
 
 ### Key Technical Decisions
 
@@ -191,3 +230,4 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 - **Pattern**: Each chat turn uses `render_loop()` for interactive input, then `.print()` to freeze output into terminal backlog
 - **Ctrl+C**: Handled by iocraft's render_loop directly (intercepts the signal), not by the component's event handler
 - **Terminal width**: Use `hooks.use_terminal_size()` to set top-level View width (percentage-based sizing doesn't work at the root level)
+- **Scrollback preservation**: iocraft clears the entire terminal scrollback when the viewport exceeds screen height. Rather than forking iocraft or adding a `<Static>` equivalent, we intercept the clear sequence in a wrapped stdout and replay accumulated history after it (inspired by how Ink's `<Static>` works, suggestion from Gemini)
