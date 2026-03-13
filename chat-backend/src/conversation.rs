@@ -17,6 +17,21 @@ pub struct ToolCall {
     pub arguments: String, // JSON-formatted string
 }
 
+/// A question from a tool to the user
+#[derive(Debug, Clone)]
+pub enum Elicitation {
+    YesNo { prompt: String },
+    TextPrompt { prompt: String },
+}
+
+/// The user's response to an elicitation
+#[derive(Debug, Clone)]
+pub enum ElicitationResponse {
+    Yes,
+    No,
+    Text(String),
+}
+
 /// Whether a tool call was completed or denied by the user
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolStatus {
@@ -32,6 +47,8 @@ pub enum ResponseItem {
         call: ToolCall,
         result: Option<String>,
         status: ToolStatus,
+        /// If this tool had an elicitation, the (question, answer) pair
+        elicitation_result: Option<(String, String)>,
     },
 }
 
@@ -82,6 +99,12 @@ pub(crate) enum PlannedItem {
         call: ToolCall,
         result: String, // the mock result to use if approved
     },
+    ToolUseWithElicitation {
+        call: ToolCall,
+        elicitation: Elicitation,
+        result_if_confirmed: String,
+        result_if_denied: String,
+    },
 }
 
 /// A single step yielded by ResponseSession
@@ -91,6 +114,11 @@ pub enum ResponseStep {
     Item(ResponseItem),
     /// A tool call that needs user approval before continuing
     PendingApproval(ToolCall),
+    /// A tool is asking the user a question before producing its result
+    PendingElicitation {
+        elicitation: Elicitation,
+        tool_call: ToolCall,
+    },
     /// No more items
     Done,
 }
@@ -102,6 +130,8 @@ pub struct ResponseSession {
     position: usize,
     /// The pending tool result (stored when we yield PendingApproval)
     pending_result: Option<String>,
+    /// Pending elicitation state: (result_if_confirmed, result_if_denied)
+    pending_elicitation: Option<(String, String)>,
     /// Tools that were always-approved during this session
     newly_always_approved: Vec<String>,
     /// Reference to tools that were already always-approved before this session
@@ -114,6 +144,7 @@ impl ResponseSession {
             planned,
             position: 0,
             pending_result: None,
+            pending_elicitation: None,
             newly_always_approved: Vec::new(),
             already_approved,
         }
@@ -123,6 +154,23 @@ impl ResponseSession {
     /// If a tool call needs approval, returns PendingApproval and pauses.
     /// Call approve(), deny(), or always_approve() to resolve before calling next() again.
     pub fn next_step(&mut self) -> ResponseStep {
+        // If there's a pending elicitation (approval was just resolved for a
+        // ToolUseWithElicitation), yield the elicitation prompt now.
+        if let Some((confirmed, denied)) = self.pending_elicitation.take() {
+            let call = self.get_last_tool_call();
+            let elicitation = match &self.planned[self.position - 1] {
+                PlannedItem::ToolUseWithElicitation { elicitation, .. } => elicitation.clone(),
+                _ => panic!("pending_elicitation set without ToolUseWithElicitation"),
+            };
+            // Store the results for respond_elicitation
+            self.pending_result = None;
+            self.pending_elicitation = Some((confirmed, denied));
+            return ResponseStep::PendingElicitation {
+                elicitation,
+                tool_call: call,
+            };
+        }
+
         if self.position >= self.planned.len() {
             return ResponseStep::Done;
         }
@@ -143,6 +191,7 @@ impl ResponseSession {
                         call: call.clone(),
                         result: Some(result.clone()),
                         status: ToolStatus::Completed,
+                        elicitation_result: None,
                     };
                     self.position += 1;
                     ResponseStep::Item(item)
@@ -153,23 +202,63 @@ impl ResponseSession {
                     ResponseStep::PendingApproval(call.clone())
                 }
             }
+            PlannedItem::ToolUseWithElicitation {
+                call,
+                elicitation,
+                result_if_confirmed,
+                result_if_denied,
+            } => {
+                let is_auto_approved = self.already_approved.contains(&call.tool_name)
+                    || self.newly_always_approved.contains(&call.tool_name);
+
+                if is_auto_approved {
+                    // Skip approval, go straight to elicitation
+                    self.pending_elicitation =
+                        Some((result_if_confirmed.clone(), result_if_denied.clone()));
+                    self.position += 1;
+                    ResponseStep::PendingElicitation {
+                        elicitation: elicitation.clone(),
+                        tool_call: call.clone(),
+                    }
+                } else {
+                    // Need approval first — store elicitation data for after approval
+                    self.pending_result = Some(String::new()); // placeholder
+                    self.pending_elicitation =
+                        Some((result_if_confirmed.clone(), result_if_denied.clone()));
+                    self.position += 1;
+                    ResponseStep::PendingApproval(call.clone())
+                }
+            }
         }
     }
 
-    /// Approve the pending tool call, returning the resolved ResponseItem
-    pub fn approve(&mut self) -> ResponseItem {
-        let result = self
-            .pending_result
+    /// Approve the pending tool call, returning the resolved ResponseItem.
+    ///
+    /// For tools with elicitation, this doesn't return the final item —
+    /// the caller must call `next_step()` again to get the `PendingElicitation`,
+    /// then `respond_elicitation()` to get the final item.
+    pub fn approve(&mut self) -> Option<ResponseItem> {
+        self.pending_result
             .take()
             .expect("approve() called without a pending tool call");
-        // The call info was already yielded in PendingApproval, but we need it
-        // from the planned items. Position was already incremented in next().
+
+        // If there's a pending elicitation, don't resolve yet — next_step() will
+        // yield PendingElicitation
+        if self.pending_elicitation.is_some() {
+            return None;
+        }
+
         let call = self.get_last_tool_call();
-        ResponseItem::ToolUse {
+        let result = match &self.planned[self.position - 1] {
+            PlannedItem::ToolUse { result, .. } => result.clone(),
+            _ => panic!("expected ToolUse at position"),
+        };
+        Some(ResponseItem::ToolUse {
             call,
             result: Some(result),
             status: ToolStatus::Completed,
-        }
+            elicitation_result: None,
+        })
     }
 
     /// Deny the pending tool call, returning the resolved ResponseItem
@@ -177,26 +266,70 @@ impl ResponseSession {
         self.pending_result
             .take()
             .expect("deny() called without a pending tool call");
+        // Clear any pending elicitation — denial skips the elicitation
+        self.pending_elicitation = None;
         let call = self.get_last_tool_call();
         ResponseItem::ToolUse {
             call,
             result: None,
             status: ToolStatus::Denied,
+            elicitation_result: None,
         }
     }
 
     /// Approve and mark this tool for auto-approval in future calls
-    pub fn always_approve(&mut self) -> ResponseItem {
-        let result = self
-            .pending_result
+    pub fn always_approve(&mut self) -> Option<ResponseItem> {
+        self.pending_result
             .take()
             .expect("always_approve() called without a pending tool call");
+
         let call = self.get_last_tool_call();
         self.newly_always_approved.push(call.tool_name.clone());
+
+        // If there's a pending elicitation, don't resolve yet
+        if self.pending_elicitation.is_some() {
+            return None;
+        }
+
+        let result = match &self.planned[self.position - 1] {
+            PlannedItem::ToolUse { result, .. } => result.clone(),
+            _ => panic!("expected ToolUse at position"),
+        };
+        Some(ResponseItem::ToolUse {
+            call,
+            result: Some(result),
+            status: ToolStatus::Completed,
+            elicitation_result: None,
+        })
+    }
+
+    /// Resolve a pending elicitation, returning the final ResponseItem::ToolUse
+    pub fn respond_elicitation(&mut self, response: ElicitationResponse) -> ResponseItem {
+        let (result_if_confirmed, result_if_denied) = self
+            .pending_elicitation
+            .take()
+            .expect("respond_elicitation() called without a pending elicitation");
+
+        let call = self.get_last_tool_call();
+        let elicitation = match &self.planned[self.position - 1] {
+            PlannedItem::ToolUseWithElicitation { elicitation, .. } => elicitation.clone(),
+            _ => panic!("expected ToolUseWithElicitation at position"),
+        };
+
+        let prompt = match &elicitation {
+            Elicitation::YesNo { prompt } | Elicitation::TextPrompt { prompt } => prompt.clone(),
+        };
+
+        let (result, answer_text) = match response {
+            ElicitationResponse::Yes => (result_if_confirmed, "Yes".to_string()),
+            ElicitationResponse::No => (result_if_denied, "No".to_string()),
+            ElicitationResponse::Text(ref text) => (result_if_confirmed, text.clone()),
+        };
         ResponseItem::ToolUse {
             call,
             result: Some(result),
             status: ToolStatus::Completed,
+            elicitation_result: Some((prompt, answer_text)),
         }
     }
 
@@ -208,8 +341,9 @@ impl ResponseSession {
     fn get_last_tool_call(&self) -> ToolCall {
         // position was already incremented past the tool call in next()
         match &self.planned[self.position - 1] {
-            PlannedItem::ToolUse { call, .. } => call.clone(),
-            _ => panic!("expected ToolUse at position"),
+            PlannedItem::ToolUse { call, .. }
+            | PlannedItem::ToolUseWithElicitation { call, .. } => call.clone(),
+            _ => panic!("expected ToolUse or ToolUseWithElicitation at position"),
         }
     }
 }
@@ -225,7 +359,10 @@ impl Conversation {
     pub fn new() -> Self {
         Self {
             messages: Vec::new(),
-            always_approved: HashSet::new(),
+            always_approved: HashSet::from([
+                "delete_file".to_string(),
+                "rename_file".to_string(),
+            ]),
         }
     }
 

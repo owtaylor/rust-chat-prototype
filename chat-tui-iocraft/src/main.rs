@@ -1,10 +1,13 @@
-use chat_backend::{Conversation, ResponseItem, ResponseStep, ToolCall, ToolStatus};
+use chat_backend::{
+    Conversation, Elicitation, ElicitationResponse, ResponseItem, ResponseStep, ToolCall,
+    ToolStatus,
+};
 use iocraft::prelude::*;
 
 mod components;
 mod stdout_interceptor;
 
-use components::{ApprovalDecision, ChatTurn, ToolApproval, UserInput};
+use components::{ApprovalDecision, ChatTurn, ElicitationPrompt, ToolApproval, UserInput};
 use stdout_interceptor::{print_and_record, History, InterceptingWriter};
 
 fn main() {
@@ -49,8 +52,33 @@ fn main() {
                     let resolved = match decision {
                         ApprovalDecision::Approve => session.approve(),
                         ApprovalDecision::AlwaysApprove => session.always_approve(),
-                        ApprovalDecision::Deny => session.deny(),
+                        ApprovalDecision::Deny => Some(session.deny()),
                     };
+                    if let Some(item) = resolved {
+                        items.push(item);
+                    }
+                    // If None, there's a pending elicitation — next_step() will yield it
+                }
+                ResponseStep::PendingElicitation {
+                    elicitation,
+                    tool_call,
+                } => {
+                    let (response, new_expanded) = match show_elicitation_prompt(
+                        &items,
+                        &tool_call,
+                        &elicitation,
+                        expanded,
+                        &history,
+                    ) {
+                        Some(result) => result,
+                        None => {
+                            // Ctrl+C during elicitation
+                            conversation.finish_session(session, items);
+                            return;
+                        }
+                    };
+                    expanded = new_expanded;
+                    let resolved = session.respond_elicitation(response);
                     items.push(resolved);
                 }
                 ResponseStep::Done => break,
@@ -149,6 +177,37 @@ fn show_approval_prompt(
     decision.map(|d| (d, expanded))
 }
 
+/// Show an elicitation prompt. Returns (response, expanded_state) or None on Ctrl+C.
+fn show_elicitation_prompt(
+    items: &Vec<ResponseItem>,
+    tool_call: &ToolCall,
+    elicitation: &Elicitation,
+    initial_expanded: bool,
+    history: &History,
+) -> Option<(ElicitationResponse, bool)> {
+    let mut response: Option<ElicitationResponse> = None;
+    let mut expanded = initial_expanded;
+    let writer = InterceptingWriter::new(history.clone());
+
+    smol::block_on(
+        element! {
+            ElicitationPrompt(
+                items: items,
+                tool_call: tool_call,
+                elicitation: elicitation,
+                response_out: &mut response,
+                expanded_out: &mut expanded,
+                initial_expanded: initial_expanded,
+            )
+        }
+        .render_loop()
+        .stdout(writer),
+    )
+    .ok();
+
+    response.map(|r| (r, expanded))
+}
+
 /// Show the response interactively with Ctrl+O toggling, plus a text input prompt.
 /// Returns (user_input, expanded_state) or None on Ctrl+C.
 fn show_response_and_get_input(
@@ -208,12 +267,17 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                 call,
                 result,
                 status,
+                elicitation_result,
             } => {
                 let is_denied = *status == ToolStatus::Denied;
                 let status_icon = if is_denied { "\u{2717}" } else { "\u{2713}" };
                 let status_color = if is_denied { Color::Red } else { Color::Green };
 
                 if expanded {
+                    let elicitation_line = elicitation_result
+                        .as_ref()
+                        .map(|(q, a)| format!("\u{2753} {} \u{2192} {}", q, a));
+
                     print_and_record(
                         &mut element! {
                             View(flex_direction: FlexDirection::Column) {
@@ -227,6 +291,11 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                                 View(padding_left: 3) {
                                     Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
                                 }
+                                #(elicitation_line.map(|e| element! {
+                                    View(padding_left: 3) {
+                                        Text(content: e, color: Color::Magenta)
+                                    }
+                                }))
                                 #(result.as_ref().map(|r| element! {
                                     View(padding_left: 3) {
                                         Text(content: format!("result: {}", r), color: Color::DarkGrey)
@@ -237,6 +306,10 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                         history,
                     );
                 } else {
+                    let elicitation_summary = elicitation_result
+                        .as_ref()
+                        .map(|(q, a)| format!(" \u{2753} {} \u{2192} {}", q, a));
+
                     print_and_record(
                         &mut element! {
                             View {
@@ -244,6 +317,9 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                                 Text(content: status_icon, color: status_color)
                                 #(is_denied.then(|| element! {
                                     Text(content: " [denied]", color: Color::Red)
+                                }))
+                                #(elicitation_summary.map(|e| element! {
+                                    Text(content: e, color: Color::Magenta)
                                 }))
                             }
                         },

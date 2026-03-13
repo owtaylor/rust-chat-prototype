@@ -1,4 +1,4 @@
-use chat_backend::{ResponseItem, ToolCall, ToolStatus};
+use chat_backend::{Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolStatus};
 use iocraft::prelude::*;
 
 /// Render a single ResponseItem as an AnyElement, handling expanded/collapsed tool display.
@@ -15,6 +15,7 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
             call,
             result,
             status,
+            elicitation_result,
         } => {
             let is_denied = *status == ToolStatus::Denied;
             let status_icon = if is_denied { "\u{2717}" } else { "\u{2713}" };
@@ -22,6 +23,9 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
 
             if expanded {
                 let result_line = result.as_ref().map(|r| format!("result: {}", r));
+                let elicitation_line = elicitation_result
+                    .as_ref()
+                    .map(|(q, a)| format!("\u{2753} {} \u{2192} {}", q, a));
 
                 element! {
                     View(flex_direction: FlexDirection::Column) {
@@ -35,6 +39,11 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
                         View(padding_left: 3) {
                             Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
                         }
+                        #(elicitation_line.map(|e| element! {
+                            View(padding_left: 3) {
+                                Text(content: e, color: Color::Magenta)
+                            }
+                        }))
                         #(result_line.map(|r| element! {
                             View(padding_left: 3) {
                                 Text(content: r, color: Color::DarkGrey)
@@ -44,12 +53,19 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
                 }
                 .into_any()
             } else {
+                let elicitation_summary = elicitation_result
+                    .as_ref()
+                    .map(|(q, a)| format!(" \u{2753} {} \u{2192} {}", q, a));
+
                 element! {
                     View {
                         Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
                         Text(content: status_icon, color: status_color)
                         #(is_denied.then(|| element! {
                             Text(content: " [denied]", color: Color::Red)
+                        }))
+                        #(elicitation_summary.map(|e| element! {
+                            Text(content: e, color: Color::Magenta)
                         }))
                     }
                 }
@@ -301,6 +317,171 @@ pub fn ToolApproval<'a>(
                         color: Color::DarkGrey,
                     )
                 }
+            }
+        }
+    }
+}
+
+/// Render a tool call that is awaiting an elicitation response
+fn render_elicitation_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
+    if expanded {
+        element! {
+            View(flex_direction: FlexDirection::Column) {
+                View {
+                    Text(content: format!("\u{1f527} {} ", call.tool_name), color: Color::Yellow)
+                    Text(content: "[awaiting response]", color: Color::Magenta)
+                }
+                View(padding_left: 3) {
+                    Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
+                }
+            }
+        }
+        .into_any()
+    } else {
+        element! {
+            View {
+                Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
+                Text(content: "[awaiting response]", color: Color::Magenta)
+            }
+        }
+        .into_any()
+    }
+}
+
+#[derive(Default, Props)]
+pub struct ElicitationPromptProps<'a> {
+    /// Items resolved so far
+    pub items: Option<&'a Vec<ResponseItem>>,
+    /// The tool call context
+    pub tool_call: Option<&'a ToolCall>,
+    /// The elicitation to show
+    pub elicitation: Option<&'a Elicitation>,
+    /// Set to the user's response on exit
+    pub response_out: Option<&'a mut Option<ElicitationResponse>>,
+    /// Set to the current expansion state on exit
+    pub expanded_out: Option<&'a mut bool>,
+    /// Initial expansion state
+    pub initial_expanded: Option<bool>,
+}
+
+/// Elicitation prompt — shows items so far + tool context + question.
+/// YesNo mode uses raw key events; TextPrompt mode uses a TextInput.
+#[component]
+pub fn ElicitationPrompt<'a>(
+    props: &mut ElicitationPromptProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let mut system = hooks.use_context_mut::<SystemContext>();
+
+    let initial = props.initial_expanded.unwrap_or(false);
+    let mut expanded = hooks.use_state(move || initial);
+    let mut yes_no_answer = hooks.use_state(|| None::<bool>); // true=yes, false=no
+    let mut text_input = hooks.use_state(String::new);
+    let mut should_submit_text = hooks.use_state(|| false);
+    let (width, _height) = hooks.use_terminal_size();
+
+    let is_text_prompt = matches!(
+        props.elicitation.as_ref(),
+        Some(Elicitation::TextPrompt { .. })
+    );
+
+    hooks.use_terminal_events(move |event| match event {
+        TerminalEvent::Key(KeyEvent {
+            code,
+            kind,
+            modifiers,
+            ..
+        }) if kind != KeyEventKind::Release => {
+            if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
+                expanded.set(!expanded.get());
+                return;
+            }
+
+            if is_text_prompt {
+                // TextPrompt: Enter submits
+                if code == KeyCode::Enter {
+                    should_submit_text.set(true);
+                }
+            } else {
+                // YesNo: y/n keys
+                match code {
+                    KeyCode::Char('y') => yes_no_answer.set(Some(true)),
+                    KeyCode::Char('n') => yes_no_answer.set(Some(false)),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    });
+
+    // Check for exit conditions
+    let should_exit = if is_text_prompt {
+        should_submit_text.get()
+    } else {
+        yes_no_answer.get().is_some()
+    };
+
+    if should_exit {
+        let final_response = if is_text_prompt {
+            ElicitationResponse::Text(text_input.to_string())
+        } else if yes_no_answer.get().unwrap() {
+            ElicitationResponse::Yes
+        } else {
+            ElicitationResponse::No
+        };
+
+        if let Some(response_out) = props.response_out.as_mut() {
+            **response_out = Some(final_response);
+        }
+        if let Some(expanded_out) = props.expanded_out.as_mut() {
+            **expanded_out = expanded.get();
+        }
+        system.exit();
+        element!(View)
+    } else {
+        let is_expanded = expanded.get();
+        let prompt_text = match props.elicitation.as_ref() {
+            Some(Elicitation::YesNo { prompt }) => prompt.clone(),
+            Some(Elicitation::TextPrompt { prompt }) => prompt.clone(),
+            None => String::new(),
+        };
+
+        element! {
+            View(flex_direction: FlexDirection::Column, width: width) {
+                #(props.items.iter().flat_map(|items| items.iter()).map(|item| {
+                    render_response_item(item, is_expanded)
+                }))
+                #(props.tool_call.as_ref().map(|call| {
+                    render_elicitation_tool(call, is_expanded)
+                }))
+                #(if is_text_prompt {
+                    element! {
+                        View(flex_direction: FlexDirection::Column) {
+                            View {
+                                Text(content: format!("\u{2753} {}", prompt_text), color: Color::Magenta)
+                            }
+                            View {
+                                Text(content: "> ", color: Color::Magenta)
+                                View(flex_grow: 1.0) {
+                                    TextInput(
+                                        value: text_input.to_string(),
+                                        has_focus: true,
+                                        on_change: move |v| text_input.set(v),
+                                    )
+                                }
+                            }
+                        }
+                    }.into_any()
+                } else {
+                    element! {
+                        View {
+                            Text(
+                                content: format!("\u{2753} {} [y]es [n]o [Ctrl+O] expand", prompt_text),
+                                color: Color::Magenta,
+                            )
+                        }
+                    }.into_any()
+                })
             }
         }
     }

@@ -1,4 +1,4 @@
-use crate::conversation::{Message, PlannedItem, ToolCall};
+use crate::conversation::{Elicitation, Message, PlannedItem, ToolCall};
 
 /// Generate a planned mock response based on conversation history.
 ///
@@ -13,6 +13,41 @@ pub(crate) fn generate_planned_response(history: &[Message]) -> Vec<PlannedItem>
         .unwrap_or("");
 
     let lower = last_user_msg.to_lowercase();
+
+    // Elicitation-triggering keywords (checked before general tool keywords)
+    if lower.contains("delete") {
+        return vec![
+            PlannedItem::ToolUseWithElicitation {
+                call: ToolCall {
+                    tool_name: "delete_file".into(),
+                    arguments: r#"{"path": "important_data.txt"}"#.into(),
+                },
+                elicitation: Elicitation::YesNo {
+                    prompt: "Are you sure you want to delete this file?".into(),
+                },
+                result_if_confirmed: "File deleted.".into(),
+                result_if_denied: "File deletion cancelled.".into(),
+            },
+            PlannedItem::Text("I handled the file deletion as requested.".into()),
+        ];
+    }
+
+    if lower.contains("rename") {
+        return vec![
+            PlannedItem::ToolUseWithElicitation {
+                call: ToolCall {
+                    tool_name: "rename_file".into(),
+                    arguments: r#"{"path": "old_name.txt"}"#.into(),
+                },
+                elicitation: Elicitation::TextPrompt {
+                    prompt: "What should the new filename be?".into(),
+                },
+                result_if_confirmed: "File renamed successfully.".into(),
+                result_if_denied: String::new(), // TextPrompt always confirms
+            },
+            PlannedItem::Text("I renamed the file as requested.".into()),
+        ];
+    }
 
     // Tool-triggering keywords
     if lower.contains("file") || lower.contains("read") {
@@ -144,14 +179,22 @@ mod tests {
     use crate::conversation::{MessageType, ResponseItem, ResponseSession, ToolStatus};
     use std::collections::HashSet;
 
-    /// Helper: run a session to completion, auto-approving everything
+    /// Helper: run a session to completion, auto-approving everything and confirming elicitations
     fn run_session_approve_all(session: &mut ResponseSession) -> Vec<ResponseItem> {
-        use crate::conversation::ResponseStep;
+        use crate::conversation::{ElicitationResponse, ResponseStep};
         let mut items = Vec::new();
         loop {
             match session.next_step() {
                 ResponseStep::Item(item) => items.push(item),
-                ResponseStep::PendingApproval(_) => items.push(session.approve()),
+                ResponseStep::PendingApproval(_) => {
+                    if let Some(item) = session.approve() {
+                        items.push(item);
+                    }
+                    // If None, there's a pending elicitation — next_step() will yield it
+                }
+                ResponseStep::PendingElicitation { .. } => {
+                    items.push(session.respond_elicitation(ElicitationResponse::Yes));
+                }
                 ResponseStep::Done => break,
             }
         }
@@ -199,6 +242,7 @@ mod tests {
                 call,
                 result,
                 status,
+                ..
             } => {
                 assert_eq!(call.tool_name, "read_file");
                 assert!(call.arguments.contains("config.toml"));
@@ -240,6 +284,7 @@ mod tests {
                 call,
                 result,
                 status,
+                ..
             } => {
                 assert_eq!(call.tool_name, "calculator");
                 assert_eq!(result.as_deref(), Some("4"));
@@ -302,6 +347,9 @@ mod tests {
             match session.next_step() {
                 ResponseStep::Item(item) => items.push(item),
                 ResponseStep::PendingApproval(_) => items.push(session.deny()),
+                ResponseStep::PendingElicitation { .. } => {
+                    items.push(session.respond_elicitation(crate::ElicitationResponse::Yes));
+                }
                 ResponseStep::Done => break,
             }
         }
@@ -312,6 +360,7 @@ mod tests {
                 call,
                 result,
                 status,
+                ..
             } => {
                 assert_eq!(call.tool_name, "read_file");
                 assert!(result.is_none());
@@ -337,6 +386,7 @@ mod tests {
                     session.always_approve();
                     break;
                 }
+                ResponseStep::PendingElicitation { .. } => break,
                 ResponseStep::Done => break,
             }
         }
@@ -378,12 +428,17 @@ mod tests {
                 ResponseStep::PendingApproval(_) => {
                     tool_count += 1;
                     // Approve first tool, deny second, approve third
-                    let item = match tool_count {
-                        1 => session.approve(),
-                        2 => session.deny(),
-                        _ => session.approve(),
-                    };
-                    items.push(item);
+                    match tool_count {
+                        2 => items.push(session.deny()),
+                        _ => {
+                            if let Some(item) = session.approve() {
+                                items.push(item);
+                            }
+                        }
+                    }
+                }
+                ResponseStep::PendingElicitation { .. } => {
+                    items.push(session.respond_elicitation(crate::ElicitationResponse::Yes));
                 }
                 ResponseStep::Done => break,
             }

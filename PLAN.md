@@ -114,33 +114,38 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ---
 
-## Phase 4: Elicitation Support
+## Phase 4: Elicitation Support (COMPLETE)
 
 **Goal**: Handle mid-conversation questions from tools, Ctrl+O shows context
 
-### Tasks
+### Implementation
 
-- [ ] Backend elicitation support
-  - [ ] Define `Elicitation` message type (yes/no question, text prompt)
-  - [ ] Mock tools that trigger elicitation (e.g., "Which file did you mean?")
-  - [ ] Pause backend state until elicitation is answered
+- [x] Backend: Elicitation types and session support
+  - [x] `Elicitation` enum: `YesNo { prompt }`, `TextPrompt { prompt }`
+  - [x] `ElicitationResponse` enum: `Yes`, `No`, `Text(String)`
+  - [x] `PlannedItem::ToolUseWithElicitation` variant with confirmed/denied results
+  - [x] `ResponseStep::PendingElicitation { elicitation, tool_call }` yielded after approval
+  - [x] `ResponseSession::respond_elicitation()` resolves with appropriate result
+  - [x] `approve()`/`always_approve()` return `Option<ResponseItem>` (None when elicitation pending)
+  - [x] `ResponseItem::ToolUse` carries `elicitation_result: Option<(String, String)>` for frozen display
 
-- [ ] Inline elicitation display
-  - [ ] Yes/No questions inline:
-    - [ ] `❓ Delete this file? [y]es [n]o [Ctrl+O] expand`
-    - [ ] Immediate hotkey response (no enter needed)
-    - [ ] Ctrl+O expands the triggering tool call for context
-  - [ ] Text prompts inline:
-    - [ ] `❓ Which file did you mean?`
-    - [ ] `> ` (inline text input, submit with Enter)
-    - [ ] Ctrl+O still works (show what tool triggered this)
-  - [ ] Visual distinction:
-    - [ ] Different color/icon from regular chat
-    - [ ] Clear indication of waiting state
-  - [ ] Progressive flow:
-    - [ ] Elicitation appears mid-stream
-    - [ ] Response captured inline
-    - [ ] Everything freezes into backlog after next prompt
+- [x] Mock triggers in `mock_responses.rs`
+  - [x] "delete" keyword → `delete_file` tool with `YesNo` elicitation
+  - [x] "rename" keyword → `rename_file` tool with `TextPrompt` elicitation
+  - [x] Both tools pre-approved in `Conversation::new()` so elicitation flow is immediate
+
+- [x] Frontend: `ElicitationPrompt` component
+  - [x] YesNo mode: raw key events (`y`/`n`), `❓ prompt [y]es [n]o [Ctrl+O] expand`
+  - [x] TextPrompt mode: `TextInput` with `> ` prompt, Enter to submit
+  - [x] `render_elicitation_tool()` helper shows `[awaiting response]` in magenta
+  - [x] Ctrl+O toggle works in both modes
+
+- [x] Elicitation results preserved in frozen output
+  - [x] Collapsed: `🔧 tool(…) ✓ ❓ question → answer` inline
+  - [x] Expanded: Q&A on indented magenta line between args and result
+  - [x] Consistent rendering in both interactive components and `print_response()`
+
+- [x] Tests: elicitation confirm, deny, and text prompt flows
 
 **Success Criteria**: Tool asks questions inline, user responds with hotkeys or text, Ctrl+O provides context, flow continues naturally
 
@@ -198,8 +203,8 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ## Current Status
 
-**Active Phase**: Phase 3 complete
-**Next Milestone**: Phase 4 - Elicitation Support
+**Active Phase**: Phase 4 complete
+**Next Milestone**: Phase 5 - Streaming and Polish
 
 ### Key Technical Decisions
 
