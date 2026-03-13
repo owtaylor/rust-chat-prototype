@@ -83,33 +83,32 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ---
 
-## Phase 3: Tool Approval Flow
+## Phase 3: Tool Approval Flow (COMPLETE)
 
 **Goal**: Allow user to approve/deny tool executions with Ctrl+O to expand
 
-### Tasks
+### Implementation
 
-- [ ] Add approval state to backend
-  - [ ] Tool call states: Pending, Approved, Denied, AlwaysApprove
-  - [ ] Callback mechanism for frontend to send approval decisions
-  - [ ] Update mock backend to pause on tool calls awaiting approval
+- [x] Backend: `ResponseSession` step-by-step iterator
+  - [x] `ToolStatus { Completed, Denied }` enum on `ResponseItem::ToolUse`
+  - [x] `PlannedItem` (crate-internal) — pre-approval response items
+  - [x] `ResponseStep { Item, PendingApproval, Done }` yielded by session
+  - [x] `ResponseSession` wraps planned items, auto-approves always-approved tools, pauses otherwise
+  - [x] `approve()`, `deny()`, `always_approve()` resolve pending tool calls
+  - [x] `Conversation::send_message()` returns `ResponseSession`; `finish_session()` stores results
+  - [x] `always_approved: HashSet<String>` persists across sessions on `Conversation`
 
-- [ ] Implement inline approval UI
-  - [ ] When tool needs approval, render inline prompt:
-    - [ ] `🔧 read_file("secrets.txt") [pending approval]`
-    - [ ] `[a]pprove  [A]lways  [d]eny  [Ctrl+O] expand`
-  - [ ] Keyboard shortcuts (no mouse needed):
-    - [ ] `a` - approve this once
-    - [ ] `A` - always approve this tool
-    - [ ] `d` - deny execution
-    - [ ] `Ctrl+O` - global toggle to expand/collapse arguments
-  - [ ] Visual feedback:
-    - [ ] Update tool status inline `[approved]` / `[denied]`
-    - [ ] Show expanded arguments when Ctrl+O toggled on
-    - [ ] Highlight current action
-  - [ ] Progressive continuation:
-    - [ ] After approval, backend continues
-    - [ ] Approval state frozen in backlog
+- [x] Frontend: `ToolApproval` component
+  - [x] Shows accumulated items + pending tool call with `[pending approval]` indicator
+  - [x] `[a]pprove  [A]lways  [d]eny  [Ctrl+O] expand` hint line
+  - [x] Raw key events (no TextInput) — `a`/`A`/`d` for decisions, Ctrl+O for toggle
+  - [x] Expanded state threaded through approval prompts → ChatTurn → frozen scrollback
+
+- [x] Frontend: Updated rendering
+  - [x] Shared `render_response_item()` / `render_pending_tool()` helpers
+  - [x] Denied tools: ✗ in red with `[denied]`, no result displayed
+  - [x] `ChatTurn` accepts `initial_expanded` prop for state continuity
+  - [x] Chat loop restructured: steps through session, shows approval prompts, freezes final state
 
 **Success Criteria**: Can approve/deny tools with hotkeys, toggle expansion with Ctrl+O anytime, flow continues inline
 
@@ -199,8 +198,8 @@ Phased approach to building the TUI chat prototype, starting with core functiona
 
 ## Current Status
 
-**Active Phase**: Phase 2.5 complete
-**Next Milestone**: Phase 3 - Tool Approval Flow
+**Active Phase**: Phase 3 complete
+**Next Milestone**: Phase 4 - Elicitation Support
 
 ### Key Technical Decisions
 

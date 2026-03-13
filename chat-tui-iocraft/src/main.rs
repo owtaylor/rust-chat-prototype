@@ -1,10 +1,10 @@
-use chat_backend::{Conversation, ResponseItem};
+use chat_backend::{Conversation, ResponseItem, ResponseStep, ToolCall, ToolStatus};
 use iocraft::prelude::*;
 
 mod components;
 mod stdout_interceptor;
 
-use components::{ChatTurn, UserInput};
+use components::{ApprovalDecision, ChatTurn, ToolApproval, UserInput};
 use stdout_interceptor::{print_and_record, History, InterceptingWriter};
 
 fn main() {
@@ -25,17 +25,53 @@ fn main() {
         // Print frozen user message
         print_user_message(&user_message, &history);
 
-        // Get assistant response
-        let response = conversation.send_message(user_message.clone());
+        // Get session for step-by-step processing
+        let mut session = conversation.send_message(user_message.clone());
+
+        // Process response items, pausing for tool approvals
+        let mut items: Vec<ResponseItem> = Vec::new();
+        let mut expanded = false;
+
+        loop {
+            match session.next_step() {
+                ResponseStep::Item(item) => items.push(item),
+                ResponseStep::PendingApproval(call) => {
+                    let (decision, new_expanded) =
+                        match show_approval_prompt(&items, &call, expanded, &history) {
+                            Some(result) => result,
+                            None => {
+                                // Ctrl+C during approval — finish what we have
+                                conversation.finish_session(session, items);
+                                return;
+                            }
+                        };
+                    expanded = new_expanded;
+                    let resolved = match decision {
+                        ApprovalDecision::Approve => session.approve(),
+                        ApprovalDecision::AlwaysApprove => session.always_approve(),
+                        ApprovalDecision::Deny => session.deny(),
+                    };
+                    items.push(resolved);
+                }
+                ResponseStep::Done => break,
+            }
+        }
 
         // Show response interactively (with Ctrl+O toggling) + get next input
-        let (next_input, expanded) = match show_response_and_get_input(&response, &history) {
-            Some(result) => result,
-            None => break, // Ctrl+C
-        };
+        let (next_input, new_expanded) =
+            match show_response_and_get_input(&items, expanded, &history) {
+                Some(result) => result,
+                None => {
+                    conversation.finish_session(session, items);
+                    break; // Ctrl+C
+                }
+            };
 
         // Freeze the response into scrollback
-        print_response(&response, expanded, &history);
+        print_response(&items, new_expanded, &history);
+
+        // Finish session (stores in history, persists always-approved)
+        conversation.finish_session(session, items);
 
         if next_input.trim().is_empty() {
             // Re-enter the input loop for empty messages
@@ -84,14 +120,44 @@ fn get_user_input(history: &History) -> Option<String> {
     input
 }
 
+/// Show a tool approval prompt. Returns (decision, expanded_state) or None on Ctrl+C.
+fn show_approval_prompt(
+    items: &Vec<ResponseItem>,
+    pending_call: &ToolCall,
+    initial_expanded: bool,
+    history: &History,
+) -> Option<(ApprovalDecision, bool)> {
+    let mut decision: Option<ApprovalDecision> = None;
+    let mut expanded = initial_expanded;
+    let writer = InterceptingWriter::new(history.clone());
+
+    smol::block_on(
+        element! {
+            ToolApproval(
+                items: items,
+                pending_call: pending_call,
+                decision_out: &mut decision,
+                expanded_out: &mut expanded,
+                initial_expanded: initial_expanded,
+            )
+        }
+        .render_loop()
+        .stdout(writer),
+    )
+    .ok();
+
+    decision.map(|d| (d, expanded))
+}
+
 /// Show the response interactively with Ctrl+O toggling, plus a text input prompt.
 /// Returns (user_input, expanded_state) or None on Ctrl+C.
 fn show_response_and_get_input(
     response: &Vec<ResponseItem>,
+    initial_expanded: bool,
     history: &History,
 ) -> Option<(String, bool)> {
     let mut input: Option<String> = None;
-    let mut expanded = false;
+    let mut expanded = initial_expanded;
     let writer = InterceptingWriter::new(history.clone());
 
     smol::block_on(
@@ -100,6 +166,7 @@ fn show_response_and_get_input(
                 response: response,
                 input_out: &mut input,
                 expanded_out: &mut expanded,
+                initial_expanded: initial_expanded,
             )
         }
         .render_loop()
@@ -137,21 +204,34 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                     history,
                 );
             }
-            ResponseItem::ToolUse { call, result } => {
+            ResponseItem::ToolUse {
+                call,
+                result,
+                status,
+            } => {
+                let is_denied = *status == ToolStatus::Denied;
+                let status_icon = if is_denied { "\u{2717}" } else { "\u{2713}" };
+                let status_color = if is_denied { Color::Red } else { Color::Green };
+
                 if expanded {
                     print_and_record(
                         &mut element! {
                             View(flex_direction: FlexDirection::Column) {
                                 View {
                                     Text(content: format!("\u{1f527} {} ", call.tool_name), color: Color::Yellow)
-                                    Text(content: "\u{2713}", color: Color::Green)
+                                    Text(content: status_icon, color: status_color)
+                                    #(is_denied.then(|| element! {
+                                        Text(content: " [denied]", color: Color::Red)
+                                    }))
                                 }
                                 View(padding_left: 3) {
                                     Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
                                 }
-                                View(padding_left: 3) {
-                                    Text(content: format!("result: {}", result), color: Color::DarkGrey)
-                                }
+                                #(result.as_ref().map(|r| element! {
+                                    View(padding_left: 3) {
+                                        Text(content: format!("result: {}", r), color: Color::DarkGrey)
+                                    }
+                                }))
                             }
                         },
                         history,
@@ -161,7 +241,10 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                         &mut element! {
                             View {
                                 Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
-                                Text(content: "\u{2713}", color: Color::Green)
+                                Text(content: status_icon, color: status_color)
+                                #(is_denied.then(|| element! {
+                                    Text(content: " [denied]", color: Color::Red)
+                                }))
                             }
                         },
                         history,

@@ -1,10 +1,10 @@
-use crate::conversation::{Message, ResponseItem, ToolCall};
+use crate::conversation::{Message, PlannedItem, ToolCall};
 
-/// Generate a mock response based on conversation history
+/// Generate a planned mock response based on conversation history.
 ///
-/// Returns a Vec<ResponseItem> which may contain text blocks and/or tool calls.
-/// Certain keywords trigger mock tool usage.
-pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
+/// Returns a Vec<PlannedItem> — tool calls have results but haven't been
+/// approved yet. The ResponseSession handles approval flow.
+pub(crate) fn generate_planned_response(history: &[Message]) -> Vec<PlannedItem> {
     let last_user_msg = history
         .iter()
         .rev()
@@ -17,14 +17,14 @@ pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
     // Tool-triggering keywords
     if lower.contains("file") || lower.contains("read") {
         return vec![
-            ResponseItem::ToolUse {
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "read_file".into(),
                     arguments: r#"{"path": "config.toml"}"#.into(),
                 },
                 result: "[mock]\nname = \"chat-prototype\"\nversion = \"0.1.0\"\ndebug = true".into(),
             },
-            ResponseItem::Text(
+            PlannedItem::Text(
                 "I read the config file. It contains the project name, version, and debug settings."
                     .into(),
             ),
@@ -33,14 +33,14 @@ pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
 
     if lower.contains("search") || lower.contains("find") {
         return vec![
-            ResponseItem::ToolUse {
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "search_web".into(),
                     arguments: format!(r#"{{"query": "{}"}}"#, last_user_msg),
                 },
                 result: "1. Example Result - https://example.com\n2. Another Result - https://example.org".into(),
             },
-            ResponseItem::Text(
+            PlannedItem::Text(
                 "I found a couple of relevant results from the web search.".into(),
             ),
         ];
@@ -48,54 +48,54 @@ pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
 
     if lower.contains("refactor") || lower.contains("fix") {
         return vec![
-            ResponseItem::ToolUse {
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "read_file".into(),
                     arguments: r#"{"path": "src/main.rs"}"#.into(),
                 },
                 result: "fn main() {\n    println!(\"old code\");\n}".into(),
             },
-            ResponseItem::Text("I see the issue. Let me fix that for you.".into()),
-            ResponseItem::ToolUse {
+            PlannedItem::Text("I see the issue. Let me fix that for you.".into()),
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "write_file".into(),
                     arguments: r#"{"path": "src/main.rs", "content": "fn main() {\n    println!(\"new code\");\n}"}"#.into(),
                 },
                 result: "File written successfully.".into(),
             },
-            ResponseItem::ToolUse {
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "run_command".into(),
                     arguments: r#"{"command": "cargo test"}"#.into(),
                 },
                 result: "running 3 tests\ntest tests::test_one ... ok\ntest tests::test_two ... ok\ntest tests::test_three ... ok\n\ntest result: ok. 3 passed".into(),
             },
-            ResponseItem::Text("Done! I read the file, applied the fix, and verified all tests still pass.".into()),
+            PlannedItem::Text("Done! I read the file, applied the fix, and verified all tests still pass.".into()),
         ];
     }
 
     if lower.contains("calculate") || lower.contains("math") {
         return vec![
-            ResponseItem::ToolUse {
+            PlannedItem::ToolUse {
                 call: ToolCall {
                     tool_name: "calculator".into(),
                     arguments: r#"{"expression": "2 + 2"}"#.into(),
                 },
                 result: "4".into(),
             },
-            ResponseItem::Text("The calculation result is 4.".into()),
+            PlannedItem::Text("The calculation result is 4.".into()),
         ];
     }
 
     // Plain text responses (no tools)
     if lower.contains("hello") || lower.contains("hi") {
-        return vec![ResponseItem::Text(
+        return vec![PlannedItem::Text(
             "Hello! I'm a mock chat assistant. I'm here to help you experiment with the inline TUI interface. Try asking me something!".into(),
         )];
     }
 
     if lower.contains("help") || lower.contains("what can you do") {
-        return vec![ResponseItem::Text(
+        return vec![PlannedItem::Text(
             "I'm a simple mock assistant for testing the inline chat interface. In later phases, I'll be able to:\n\
             \u{2022} Call tools (like reading files or searching)\n\
             \u{2022} Ask for your approval before running tools\n\
@@ -106,20 +106,20 @@ pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
     }
 
     if lower.contains("weather") {
-        return vec![ResponseItem::Text(
+        return vec![PlannedItem::Text(
             "I'd love to tell you about the weather, but I'm just a mock backend! In a real implementation, \
             I would call a weather API tool here. For now, let's pretend it's sunny and 72\u{00b0}F.".into(),
         )];
     }
 
     if lower.contains("bye") || lower.contains("goodbye") {
-        return vec![ResponseItem::Text(
+        return vec![PlannedItem::Text(
             "Goodbye! Thanks for testing the chat interface. Press Ctrl+C to exit when you're ready.".into(),
         )];
     }
 
     if lower.trim().is_empty() {
-        return vec![ResponseItem::Text(
+        return vec![PlannedItem::Text(
             "I noticed you sent an empty message. Try typing something and pressing Enter!".into(),
         )];
     }
@@ -135,20 +135,37 @@ pub fn generate_response(history: &[Message]) -> Vec<ResponseItem> {
     ];
 
     let idx = history.len() % responses.len();
-    vec![ResponseItem::Text(responses[idx].clone())]
+    vec![PlannedItem::Text(responses[idx].clone())]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Message, MessageType};
+    use crate::conversation::{MessageType, ResponseItem, ResponseSession, ToolStatus};
+    use std::collections::HashSet;
+
+    /// Helper: run a session to completion, auto-approving everything
+    fn run_session_approve_all(session: &mut ResponseSession) -> Vec<ResponseItem> {
+        use crate::conversation::ResponseStep;
+        let mut items = Vec::new();
+        loop {
+            match session.next_step() {
+                ResponseStep::Item(item) => items.push(item),
+                ResponseStep::PendingApproval(_) => items.push(session.approve()),
+                ResponseStep::Done => break,
+            }
+        }
+        items
+    }
 
     #[test]
     fn test_greeting_response() {
         let messages = vec![Message::new(MessageType::User, "Hello".to_string())];
-        let response = generate_response(&messages);
-        assert_eq!(response.len(), 1);
-        match &response[0] {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
             ResponseItem::Text(s) => assert!(s.contains("Hello")),
             _ => panic!("Expected Text response for greeting"),
         }
@@ -160,9 +177,11 @@ mod tests {
             MessageType::User,
             "what can you do?".to_string(),
         )];
-        let response = generate_response(&messages);
-        assert_eq!(response.len(), 1);
-        match &response[0] {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
             ResponseItem::Text(s) => assert!(s.contains("mock assistant")),
             _ => panic!("Expected Text response for help"),
         }
@@ -171,17 +190,24 @@ mod tests {
     #[test]
     fn test_file_triggers_tool_use() {
         let messages = vec![Message::new(MessageType::User, "read the file".to_string())];
-        let response = generate_response(&messages);
-        assert!(response.len() >= 2);
-        match &response[0] {
-            ResponseItem::ToolUse { call, result } => {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert!(items.len() >= 2);
+        match &items[0] {
+            ResponseItem::ToolUse {
+                call,
+                result,
+                status,
+            } => {
                 assert_eq!(call.tool_name, "read_file");
                 assert!(call.arguments.contains("config.toml"));
-                assert!(!result.is_empty());
+                assert!(result.is_some());
+                assert_eq!(*status, ToolStatus::Completed);
             }
             _ => panic!("Expected ToolUse for file keyword"),
         }
-        assert!(matches!(&response[1], ResponseItem::Text(_)));
+        assert!(matches!(&items[1], ResponseItem::Text(_)));
     }
 
     #[test]
@@ -190,9 +216,11 @@ mod tests {
             MessageType::User,
             "search for rust".to_string(),
         )];
-        let response = generate_response(&messages);
-        assert!(response.len() >= 2);
-        match &response[0] {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert!(items.len() >= 2);
+        match &items[0] {
             ResponseItem::ToolUse { call, .. } => {
                 assert_eq!(call.tool_name, "search_web");
             }
@@ -203,12 +231,19 @@ mod tests {
     #[test]
     fn test_calculate_triggers_tool_use() {
         let messages = vec![Message::new(MessageType::User, "calculate 2+2".to_string())];
-        let response = generate_response(&messages);
-        assert!(response.len() >= 2);
-        match &response[0] {
-            ResponseItem::ToolUse { call, result } => {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert!(items.len() >= 2);
+        match &items[0] {
+            ResponseItem::ToolUse {
+                call,
+                result,
+                status,
+            } => {
                 assert_eq!(call.tool_name, "calculator");
-                assert_eq!(result, "4");
+                assert_eq!(result.as_deref(), Some("4"));
+                assert_eq!(*status, ToolStatus::Completed);
             }
             _ => panic!("Expected ToolUse for calculate keyword"),
         }
@@ -220,20 +255,21 @@ mod tests {
             MessageType::User,
             "refactor this code".to_string(),
         )];
-        let response = generate_response(&messages);
-        assert_eq!(response.len(), 5);
-        // read_file, text, write_file, run_command, text
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        assert_eq!(items.len(), 5);
         assert!(
-            matches!(&response[0], ResponseItem::ToolUse { call, .. } if call.tool_name == "read_file")
+            matches!(&items[0], ResponseItem::ToolUse { call, .. } if call.tool_name == "read_file")
         );
-        assert!(matches!(&response[1], ResponseItem::Text(_)));
+        assert!(matches!(&items[1], ResponseItem::Text(_)));
         assert!(
-            matches!(&response[2], ResponseItem::ToolUse { call, .. } if call.tool_name == "write_file")
+            matches!(&items[2], ResponseItem::ToolUse { call, .. } if call.tool_name == "write_file")
         );
         assert!(
-            matches!(&response[3], ResponseItem::ToolUse { call, .. } if call.tool_name == "run_command")
+            matches!(&items[3], ResponseItem::ToolUse { call, .. } if call.tool_name == "run_command")
         );
-        assert!(matches!(&response[4], ResponseItem::Text(_)));
+        assert!(matches!(&items[4], ResponseItem::Text(_)));
     }
 
     #[test]
@@ -242,12 +278,133 @@ mod tests {
             MessageType::User,
             "tell me a joke".to_string(),
         )];
-        let response = generate_response(&messages);
-        for item in &response {
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+        let items = run_session_approve_all(&mut session);
+        for item in &items {
             assert!(
                 matches!(item, ResponseItem::Text(_)),
                 "Expected no tool calls for plain message"
             );
         }
+    }
+
+    #[test]
+    fn test_deny_tool_call() {
+        use crate::conversation::ResponseStep;
+
+        let messages = vec![Message::new(MessageType::User, "read the file".to_string())];
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+
+        let mut items = Vec::new();
+        loop {
+            match session.next_step() {
+                ResponseStep::Item(item) => items.push(item),
+                ResponseStep::PendingApproval(_) => items.push(session.deny()),
+                ResponseStep::Done => break,
+            }
+        }
+
+        // First item should be denied tool use
+        match &items[0] {
+            ResponseItem::ToolUse {
+                call,
+                result,
+                status,
+            } => {
+                assert_eq!(call.tool_name, "read_file");
+                assert!(result.is_none());
+                assert_eq!(*status, ToolStatus::Denied);
+            }
+            _ => panic!("Expected denied ToolUse"),
+        }
+    }
+
+    #[test]
+    fn test_always_approve_persists() {
+        use crate::conversation::ResponseStep;
+
+        let messages = vec![Message::new(MessageType::User, "read the file".to_string())];
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+
+        // Always-approve the first tool
+        loop {
+            match session.next_step() {
+                ResponseStep::Item(_) => {}
+                ResponseStep::PendingApproval(_) => {
+                    session.always_approve();
+                    break;
+                }
+                ResponseStep::Done => break,
+            }
+        }
+
+        let newly_approved = session.into_always_approved();
+        assert!(newly_approved.contains(&"read_file".to_string()));
+
+        // Now create a new session with read_file already approved
+        let already_approved: HashSet<String> = newly_approved.into_iter().collect();
+        let planned2 = generate_planned_response(&messages);
+        let mut session2 = ResponseSession::new(planned2, already_approved);
+
+        // Should auto-approve read_file
+        match session2.next_step() {
+            ResponseStep::Item(ResponseItem::ToolUse { call, status, .. }) => {
+                assert_eq!(call.tool_name, "read_file");
+                assert_eq!(status, ToolStatus::Completed);
+            }
+            other => panic!("Expected auto-approved Item, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_mixed_approve_deny_multi_step() {
+        use crate::conversation::ResponseStep;
+
+        let messages = vec![Message::new(
+            MessageType::User,
+            "refactor this code".to_string(),
+        )];
+        let planned = generate_planned_response(&messages);
+        let mut session = ResponseSession::new(planned, HashSet::new());
+
+        let mut items = Vec::new();
+        let mut tool_count = 0;
+        loop {
+            match session.next_step() {
+                ResponseStep::Item(item) => items.push(item),
+                ResponseStep::PendingApproval(_) => {
+                    tool_count += 1;
+                    // Approve first tool, deny second, approve third
+                    let item = match tool_count {
+                        1 => session.approve(),
+                        2 => session.deny(),
+                        _ => session.approve(),
+                    };
+                    items.push(item);
+                }
+                ResponseStep::Done => break,
+            }
+        }
+
+        assert_eq!(items.len(), 5);
+        // read_file: approved
+        assert!(
+            matches!(&items[0], ResponseItem::ToolUse { status, .. } if *status == ToolStatus::Completed)
+        );
+        // text
+        assert!(matches!(&items[1], ResponseItem::Text(_)));
+        // write_file: denied
+        assert!(
+            matches!(&items[2], ResponseItem::ToolUse { status, result, .. } if *status == ToolStatus::Denied && result.is_none())
+        );
+        // run_command: approved
+        assert!(
+            matches!(&items[3], ResponseItem::ToolUse { status, .. } if *status == ToolStatus::Completed)
+        );
+        // text
+        assert!(matches!(&items[4], ResponseItem::Text(_)));
     }
 }
