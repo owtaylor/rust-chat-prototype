@@ -1,5 +1,8 @@
 use crate::turn_state::{CurrentInteraction, InteractionResponse, TurnEvent, TurnState};
-use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall};
+use crate::types::{
+    Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolCallStatus, ToolCallStatusExt,
+    ToolKindExt,
+};
 use iocraft::prelude::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -21,7 +24,7 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
             let icon = call.kind.icon();
             let status_icon = status.icon();
             let status_color = status.color();
-            let is_failed = *status == crate::types::ToolStatus::Failed;
+            let is_failed = *status == ToolCallStatus::Failed;
 
             if expanded {
                 let result_line = result.as_ref().map(|r| format!("result: {}", r));

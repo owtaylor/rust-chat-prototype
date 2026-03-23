@@ -1,8 +1,7 @@
 use chat_acp_agent::agent_client_protocol_schema::{
     ContentBlock, InitializeRequest, PermissionOptionKind, ProtocolVersion,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
-    ToolKind as AcpToolKind,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, ToolCallContent,
 };
 use chat_acp_agent::sacp::{self, Channel, ClientToAgent, Component, SessionMessage};
 use chat_acp_agent::MockAgent;
@@ -17,7 +16,9 @@ mod types;
 use components::{ApprovalDecision, ChatTurn, UserInput};
 use stdout_interceptor::{print_and_record, History, InterceptingWriter};
 use turn_state::TurnEvent;
-use types::{Elicitation, ElicitationResponse, ResponseItem};
+use types::{
+    Elicitation, ElicitationResponse, ResponseItem, ToolCallStatus, ToolCallStatusExt, ToolKindExt,
+};
 
 #[tokio::main]
 async fn main() {
@@ -170,21 +171,6 @@ fn map_decision_to_option_id(
         .unwrap_or_else(|| options[0].option_id.clone())
 }
 
-fn map_tool_kind(acp_kind: AcpToolKind) -> types::ToolKind {
-    match acp_kind {
-        AcpToolKind::Read => types::ToolKind::Read,
-        AcpToolKind::Edit => types::ToolKind::Edit,
-        AcpToolKind::Delete => types::ToolKind::Delete,
-        AcpToolKind::Move => types::ToolKind::Move,
-        AcpToolKind::Search => types::ToolKind::Search,
-        AcpToolKind::Execute => types::ToolKind::Execute,
-        AcpToolKind::Think => types::ToolKind::Think,
-        AcpToolKind::Fetch => types::ToolKind::Fetch,
-        AcpToolKind::SwitchMode => types::ToolKind::SwitchMode,
-        _ => types::ToolKind::Other,
-    }
-}
-
 type EventTx = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>>>;
 
 /// Handle an ACP permission request by forwarding it as a TurnEvent and waiting for the response.
@@ -332,23 +318,13 @@ async fn bridge_session_to_events(
                                             .as_ref()
                                             .map(|v| v.to_string())
                                             .unwrap_or_default(),
-                                        kind: map_tool_kind(tc.kind),
+                                        kind: tc.kind,
                                     },
                                 });
                             }
                             SessionUpdate::ToolCallUpdate(tcu) => {
                                 let id: Arc<str> = tcu.tool_call_id.0.clone();
-                                let status = tcu
-                                    .fields
-                                    .status
-                                    .map(|s| match s {
-                                        ToolCallStatus::Pending => types::ToolStatus::Pending,
-                                        ToolCallStatus::InProgress => types::ToolStatus::InProgress,
-                                        ToolCallStatus::Completed => types::ToolStatus::Completed,
-                                        ToolCallStatus::Failed => types::ToolStatus::Failed,
-                                        _ => types::ToolStatus::Pending,
-                                    })
-                                    .unwrap_or(types::ToolStatus::Pending);
+                                let status = tcu.fields.status.unwrap_or(ToolCallStatus::Pending);
 
                                 let result_text = tcu
                                     .fields
@@ -464,7 +440,7 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                 let icon = call.kind.icon();
                 let status_icon = status.icon();
                 let status_color = status.color();
-                let is_failed = *status == types::ToolStatus::Failed;
+                let is_failed = *status == ToolCallStatus::Failed;
 
                 if expanded {
                     print_and_record(

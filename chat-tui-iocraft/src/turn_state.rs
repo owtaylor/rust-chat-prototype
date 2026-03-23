@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use crate::components::ApprovalDecision;
-use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolStatus};
+use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolCallStatus};
 
 /// Events that drive the turn state machine.
 pub enum TurnEvent {
@@ -19,7 +19,7 @@ pub enum TurnEvent {
     },
     ToolStatusUpdate {
         id: Arc<str>,
-        status: ToolStatus,
+        status: ToolCallStatus,
         result: Option<String>,
     },
     PermissionRequest {
@@ -102,7 +102,7 @@ impl TurnState {
                 self.items.push(ResponseItem::ToolUse {
                     call,
                     result: None,
-                    status: ToolStatus::Pending,
+                    status: ToolCallStatus::Pending,
                 });
             }
             TurnEvent::ToolStatusUpdate { id, status, result } => {

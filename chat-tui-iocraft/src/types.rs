@@ -1,27 +1,14 @@
-//! Display types for the TUI layer.
-//!
-//! These mirror the types previously provided by `chat-backend`, decoupling
-//! the TUI from any specific backend implementation.
+//! Display types and extension traits for the TUI layer.
 
-/// The kind of tool being invoked — mirrors ACP's `ToolKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolKind {
-    Read,
-    Edit,
-    Delete,
-    Move,
-    Search,
-    Execute,
-    Think,
-    Fetch,
-    SwitchMode,
-    #[default]
-    Other,
+pub use chat_acp_agent::agent_client_protocol_schema::{ToolCallStatus, ToolKind};
+
+/// Extension trait adding display behavior to ACP's `ToolKind`.
+pub trait ToolKindExt {
+    fn icon(&self) -> &'static str;
 }
 
-impl ToolKind {
-    /// Returns an emoji icon for this tool kind.
-    pub fn icon(&self) -> &'static str {
+impl ToolKindExt for ToolKind {
+    fn icon(&self) -> &'static str {
         match self {
             ToolKind::Read => "\u{1f4d6}",           // 📖
             ToolKind::Edit => "\u{270f}\u{fe0f}",    // ✏️
@@ -32,7 +19,33 @@ impl ToolKind {
             ToolKind::Fetch => "\u{1f310}",          // 🌐
             ToolKind::Move => "\u{1f4e6}",           // 📦
             ToolKind::SwitchMode => "\u{1f504}",     // 🔄
-            ToolKind::Other => "\u{1f527}",          // 🔧
+            _ => "\u{1f527}",                        // 🔧
+        }
+    }
+}
+
+/// Extension trait adding display behavior to ACP's `ToolCallStatus`.
+pub trait ToolCallStatusExt {
+    fn icon(&self) -> &'static str;
+    fn color(&self) -> iocraft::Color;
+}
+
+impl ToolCallStatusExt for ToolCallStatus {
+    fn icon(&self) -> &'static str {
+        match self {
+            ToolCallStatus::Pending | ToolCallStatus::InProgress => "\u{23f3}", // ⏳
+            ToolCallStatus::Completed => "\u{2713}",                            // ✓
+            ToolCallStatus::Failed => "\u{2717}",                               // ✗
+            _ => "\u{23f3}",                                                    // ⏳
+        }
+    }
+
+    fn color(&self) -> iocraft::Color {
+        match self {
+            ToolCallStatus::Pending | ToolCallStatus::InProgress => iocraft::Color::Yellow,
+            ToolCallStatus::Completed => iocraft::Color::Green,
+            ToolCallStatus::Failed => iocraft::Color::Red,
+            _ => iocraft::Color::Yellow,
         }
     }
 }
@@ -45,36 +58,6 @@ pub struct ToolCall {
     pub kind: ToolKind,
 }
 
-/// Execution status of a tool call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolStatus {
-    #[default]
-    Pending,
-    InProgress,
-    Completed,
-    Failed,
-}
-
-impl ToolStatus {
-    /// Returns a status icon character.
-    pub fn icon(&self) -> &'static str {
-        match self {
-            ToolStatus::Pending | ToolStatus::InProgress => "\u{23f3}", // ⏳
-            ToolStatus::Completed => "\u{2713}",                        // ✓
-            ToolStatus::Failed => "\u{2717}",                           // ✗
-        }
-    }
-
-    /// Returns the color for the status icon.
-    pub fn color(&self) -> iocraft::Color {
-        match self {
-            ToolStatus::Pending | ToolStatus::InProgress => iocraft::Color::Yellow,
-            ToolStatus::Completed => iocraft::Color::Green,
-            ToolStatus::Failed => iocraft::Color::Red,
-        }
-    }
-}
-
 /// A single item in an assistant's response.
 #[derive(Debug, Clone)]
 pub enum ResponseItem {
@@ -82,7 +65,7 @@ pub enum ResponseItem {
     ToolUse {
         call: ToolCall,
         result: Option<String>,
-        status: ToolStatus,
+        status: ToolCallStatus,
     },
 }
 
