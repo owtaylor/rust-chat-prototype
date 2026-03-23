@@ -1,5 +1,7 @@
+use crate::turn_state::{CurrentInteraction, InteractionResponse, TurnEvent, TurnState};
 use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall};
 use iocraft::prelude::*;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Render a single ResponseItem as an AnyElement, handling expanded/collapsed tool display.
 fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'static> {
@@ -87,6 +89,33 @@ fn render_pending_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
     }
 }
 
+/// Render a tool call that is awaiting an elicitation response
+fn render_elicitation_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
+    let icon = call.kind.icon();
+    if expanded {
+        element! {
+            View(flex_direction: FlexDirection::Column) {
+                View {
+                    Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
+                    Text(content: "[awaiting response]", color: Color::Magenta)
+                }
+                View(padding_left: 3) {
+                    Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
+                }
+            }
+        }
+        .into_any()
+    } else {
+        element! {
+            View {
+                Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
+                Text(content: "[awaiting response]", color: Color::Magenta)
+            }
+        }
+        .into_any()
+    }
+}
+
 #[derive(Default, Props)]
 pub struct UserInputProps<'a> {
     /// Set to the submitted text on Enter. Left unchanged on Ctrl+C (render_loop
@@ -139,23 +168,33 @@ pub fn UserInput<'a>(
     }
 }
 
+/// The user's decision on a pending tool call
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ApprovalDecision {
+    Approve,
+    AlwaysApprove,
+    Deny,
+}
+
 #[derive(Default, Props)]
 pub struct ChatTurnProps<'a> {
-    /// The assistant's response items to display above the input prompt.
-    pub response: Option<&'a Vec<ResponseItem>>,
-    /// Set to the submitted text on Enter.
+    /// Receiver for turn events — taken on first render.
+    pub event_rx: Option<&'a mut Option<UnboundedReceiver<TurnEvent>>>,
+    /// Initial expanded state for tool detail display.
+    pub initial_expanded: Option<bool>,
+    /// Set to the submitted text on Enter (after turn completes).
     pub input_out: Option<&'a mut Option<String>>,
     /// Set to the current Ctrl+O expansion state on exit.
     pub expanded_out: Option<&'a mut bool>,
-    /// Initial expansion state (e.g. carried over from approval prompts).
-    pub initial_expanded: Option<bool>,
+    /// Set to the turn's response items on exit.
+    pub items_out: Option<&'a mut Option<Vec<ResponseItem>>>,
 }
 
-/// Combined response display + user input component.
+/// Single long-lived component for an entire chat turn.
 ///
-/// Shows the assistant's response (with Ctrl+O toggling for tool calls)
-/// followed by a text input prompt. When the user submits, the component
-/// exits with the input text and expansion state.
+/// Receives `TurnEvent`s through a channel, updates `TurnState`, and re-renders
+/// reactively. Handles all interaction modes: streaming text, tool approval,
+/// elicitation prompts, and post-turn input.
 #[component]
 pub fn ChatTurn<'a>(
     props: &mut ChatTurnProps<'a>,
@@ -163,11 +202,60 @@ pub fn ChatTurn<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let mut system = hooks.use_context_mut::<SystemContext>();
 
-    let initial = props.initial_expanded.unwrap_or(false);
+    let initial_expanded = props.initial_expanded.unwrap_or(false);
+    let mut turn_state = hooks.use_state(TurnState::new);
+    let mut expanded = hooks.use_state(move || initial_expanded);
     let mut input = hooks.use_state(String::new);
     let mut should_submit = hooks.use_state(|| false);
-    let mut expanded = hooks.use_state(move || initial);
     let (width, _height) = hooks.use_terminal_size();
+
+    // Take the receiver on first render for the event loop.
+    let mut rx_taken = props.event_rx.as_mut().and_then(|slot| slot.take());
+    hooks.use_future(async move {
+        if let Some(mut rx) = rx_taken.take() {
+            while let Some(event) = rx.recv().await {
+                let current = turn_state.read().clone();
+                turn_state.set(current.apply(event));
+            }
+        }
+    });
+
+    // Determine current interaction mode for key handling
+    let state_ref = turn_state.read();
+    let has_permission = state_ref
+        .current_interaction()
+        .as_ref()
+        .map(|ci| matches!(ci, CurrentInteraction::Permission { .. }))
+        .unwrap_or(false);
+    let is_text_elicitation = state_ref
+        .current_interaction()
+        .as_ref()
+        .map(|ci| {
+            matches!(
+                ci,
+                CurrentInteraction::Elicitation {
+                    elicitation: Elicitation::TextPrompt { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap_or(false);
+    let is_yesno_elicitation = state_ref
+        .current_interaction()
+        .as_ref()
+        .map(|ci| {
+            matches!(
+                ci,
+                CurrentInteraction::Elicitation {
+                    elicitation: Elicitation::YesNo { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap_or(false);
+    let has_interaction = has_permission || is_text_elicitation || is_yesno_elicitation;
+    let turn_complete = state_ref.turn_complete;
+    drop(state_ref);
 
     hooks.use_terminal_events(move |event| match event {
         TerminalEvent::Key(KeyEvent {
@@ -175,13 +263,76 @@ pub fn ChatTurn<'a>(
             kind,
             modifiers,
             ..
-        }) if kind != KeyEventKind::Release => match code {
-            KeyCode::Enter => should_submit.set(true),
-            KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
+        }) if kind != KeyEventKind::Release => {
+            // Ctrl+O always toggles expanded
+            if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
                 expanded.set(!expanded.get());
+                return;
             }
-            _ => {}
-        },
+
+            if has_permission {
+                // Permission mode: a/A/d
+                let decision = match code {
+                    KeyCode::Char('a') if !modifiers.contains(KeyModifiers::SHIFT) => {
+                        Some(ApprovalDecision::Approve)
+                    }
+                    KeyCode::Char('A') if modifiers.contains(KeyModifiers::SHIFT) => {
+                        Some(ApprovalDecision::AlwaysApprove)
+                    }
+                    KeyCode::Char('d') => Some(ApprovalDecision::Deny),
+                    _ => None,
+                };
+                if let Some(decision) = decision {
+                    let current = turn_state.read().clone();
+                    if let Some(CurrentInteraction::Permission { index, .. }) =
+                        current.current_interaction()
+                    {
+                        turn_state.set(
+                            current.resolve_current(index, InteractionResponse::Approval(decision)),
+                        );
+                    }
+                }
+            } else if is_yesno_elicitation {
+                // YesNo elicitation: y/n
+                let response = match code {
+                    KeyCode::Char('y') => Some(ElicitationResponse::Yes),
+                    KeyCode::Char('n') => Some(ElicitationResponse::No),
+                    _ => None,
+                };
+                if let Some(response) = response {
+                    let current = turn_state.read().clone();
+                    if let Some(CurrentInteraction::Elicitation { index, .. }) =
+                        current.current_interaction()
+                    {
+                        turn_state.set(
+                            current
+                                .resolve_current(index, InteractionResponse::Elicitation(response)),
+                        );
+                    }
+                }
+            } else if is_text_elicitation {
+                // TextPrompt elicitation: Enter submits
+                if code == KeyCode::Enter {
+                    let current = turn_state.read().clone();
+                    if let Some(CurrentInteraction::Elicitation { index, .. }) =
+                        current.current_interaction()
+                    {
+                        turn_state.set(current.resolve_current(
+                            index,
+                            InteractionResponse::Elicitation(ElicitationResponse::Text(
+                                input.to_string(),
+                            )),
+                        ));
+                        input.set(String::new());
+                    }
+                }
+            } else if !has_interaction && turn_complete {
+                // Post-turn: Enter submits next message
+                if code == KeyCode::Enter {
+                    should_submit.set(true);
+                }
+            }
+        }
         _ => {}
     });
 
@@ -192,283 +343,128 @@ pub fn ChatTurn<'a>(
         if let Some(expanded_out) = props.expanded_out.as_mut() {
             **expanded_out = expanded.get();
         }
+        if let Some(items_out) = props.items_out.as_mut() {
+            **items_out = Some(turn_state.read().items.clone());
+        }
         system.exit();
-        element!(View)
-    } else {
-        let is_expanded = expanded.get();
+        return element!(View);
+    }
 
-        element! {
-            View(flex_direction: FlexDirection::Column, width: width) {
-                #(props.response.iter().flat_map(|items| items.iter()).map(|item| {
-                    render_response_item(item, is_expanded)
-                }))
-                View {
-                    Text(content: "You> ", color: Color::Green)
-                    View(flex_grow: 1.0) {
-                        TextInput(
-                            value: input.to_string(),
-                            has_focus: true,
-                            on_change: move |v| input.set(v),
+    // Render based on current state
+    let state_ref = turn_state.read();
+    let is_expanded = expanded.get();
+    let interaction = state_ref.current_interaction();
+
+    // Build items list, filtering out the pending tool if it's in a permission interaction
+    let pending_tool_idx = match &interaction {
+        Some(CurrentInteraction::Permission { tool_call, .. }) => state_ref
+            .tool_indices
+            .iter()
+            .find(|(_, &idx)| {
+                if let ResponseItem::ToolUse { call, .. } = &state_ref.items[idx] {
+                    std::ptr::eq(call, *tool_call)
+                } else {
+                    false
+                }
+            })
+            .map(|(_, &idx)| idx),
+        _ => None,
+    };
+
+    let items_elements: Vec<AnyElement<'static>> = state_ref
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != pending_tool_idx)
+        .map(|(_, item)| render_response_item(item, is_expanded))
+        .collect();
+
+    match interaction {
+        Some(CurrentInteraction::Permission { tool_call, .. }) => {
+            let pending = render_pending_tool(tool_call, is_expanded);
+            element! {
+                View(flex_direction: FlexDirection::Column, width: width) {
+                    #(items_elements)
+                    #(pending)
+                    View {
+                        Text(
+                            content: "[a]pprove  [A]lways  [d]eny  [Ctrl+O] expand",
+                            color: Color::DarkGrey,
                         )
                     }
                 }
             }
         }
-    }
-}
-
-/// The user's decision on a pending tool call
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ApprovalDecision {
-    Approve,
-    AlwaysApprove,
-    Deny,
-}
-
-#[derive(Default, Props)]
-pub struct ToolApprovalProps<'a> {
-    /// Items resolved so far (displayed above the pending call)
-    pub items: Option<&'a Vec<ResponseItem>>,
-    /// The tool call awaiting approval
-    pub pending_call: Option<&'a ToolCall>,
-    /// Set to the user's decision on exit
-    pub decision_out: Option<&'a mut Option<ApprovalDecision>>,
-    /// Set to the current expansion state on exit
-    pub expanded_out: Option<&'a mut bool>,
-    /// Initial expansion state
-    pub initial_expanded: Option<bool>,
-}
-
-/// Tool approval component — shows items so far + pending tool call with approval keys.
-/// No TextInput — handles raw key events for a/A/d decisions.
-#[component]
-pub fn ToolApproval<'a>(
-    props: &mut ToolApprovalProps<'a>,
-    mut hooks: Hooks,
-) -> impl Into<AnyElement<'static>> {
-    let mut system = hooks.use_context_mut::<SystemContext>();
-
-    let initial = props.initial_expanded.unwrap_or(false);
-    let mut expanded = hooks.use_state(move || initial);
-    let mut decision = hooks.use_state(|| None::<ApprovalDecision>);
-    let (width, _height) = hooks.use_terminal_size();
-
-    hooks.use_terminal_events(move |event| match event {
-        TerminalEvent::Key(KeyEvent {
-            code,
-            kind,
-            modifiers,
+        Some(CurrentInteraction::Elicitation {
+            tool_call,
+            elicitation,
             ..
-        }) if kind != KeyEventKind::Release => match code {
-            KeyCode::Char('a') if !modifiers.contains(KeyModifiers::SHIFT) => {
-                decision.set(Some(ApprovalDecision::Approve));
-            }
-            KeyCode::Char('A') if modifiers.contains(KeyModifiers::SHIFT) => {
-                decision.set(Some(ApprovalDecision::AlwaysApprove));
-            }
-            KeyCode::Char('d') => {
-                decision.set(Some(ApprovalDecision::Deny));
-            }
-            KeyCode::Char('o') if modifiers.contains(KeyModifiers::CONTROL) => {
-                expanded.set(!expanded.get());
-            }
-            _ => {}
-        },
-        _ => {}
-    });
+        }) => {
+            let prompt_text = match elicitation {
+                Elicitation::YesNo { prompt } => prompt.clone(),
+                Elicitation::TextPrompt { prompt } => prompt.clone(),
+            };
+            let is_text = matches!(elicitation, Elicitation::TextPrompt { .. });
 
-    if let Some(d) = decision.get() {
-        if let Some(decision_out) = props.decision_out.as_mut() {
-            **decision_out = Some(d);
-        }
-        if let Some(expanded_out) = props.expanded_out.as_mut() {
-            **expanded_out = expanded.get();
-        }
-        system.exit();
-        element!(View)
-    } else {
-        let is_expanded = expanded.get();
-
-        element! {
-            View(flex_direction: FlexDirection::Column, width: width) {
-                #(props.items.iter().flat_map(|items| items.iter()).map(|item| {
-                    render_response_item(item, is_expanded)
-                }))
-                #(props.pending_call.as_ref().map(|call| {
-                    render_pending_tool(call, is_expanded)
-                }))
-                View {
-                    Text(
-                        content: "[a]pprove  [A]lways  [d]eny  [Ctrl+O] expand",
-                        color: Color::DarkGrey,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/// Render a tool call that is awaiting an elicitation response
-fn render_elicitation_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
-    let icon = call.kind.icon();
-    if expanded {
-        element! {
-            View(flex_direction: FlexDirection::Column) {
-                View {
-                    Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
-                    Text(content: "[awaiting response]", color: Color::Magenta)
-                }
-                View(padding_left: 3) {
-                    Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
-                }
-            }
-        }
-        .into_any()
-    } else {
-        element! {
-            View {
-                Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
-                Text(content: "[awaiting response]", color: Color::Magenta)
-            }
-        }
-        .into_any()
-    }
-}
-
-#[derive(Default, Props)]
-pub struct ElicitationPromptProps<'a> {
-    /// Items resolved so far
-    pub items: Option<&'a Vec<ResponseItem>>,
-    /// The tool call context
-    pub tool_call: Option<&'a ToolCall>,
-    /// The elicitation to show
-    pub elicitation: Option<&'a Elicitation>,
-    /// Set to the user's response on exit
-    pub response_out: Option<&'a mut Option<ElicitationResponse>>,
-    /// Set to the current expansion state on exit
-    pub expanded_out: Option<&'a mut bool>,
-    /// Initial expansion state
-    pub initial_expanded: Option<bool>,
-}
-
-/// Elicitation prompt — shows items so far + tool context + question.
-/// YesNo mode uses raw key events; TextPrompt mode uses a TextInput.
-#[component]
-pub fn ElicitationPrompt<'a>(
-    props: &mut ElicitationPromptProps<'a>,
-    mut hooks: Hooks,
-) -> impl Into<AnyElement<'static>> {
-    let mut system = hooks.use_context_mut::<SystemContext>();
-
-    let initial = props.initial_expanded.unwrap_or(false);
-    let mut expanded = hooks.use_state(move || initial);
-    let mut yes_no_answer = hooks.use_state(|| None::<bool>); // true=yes, false=no
-    let mut text_input = hooks.use_state(String::new);
-    let mut should_submit_text = hooks.use_state(|| false);
-    let (width, _height) = hooks.use_terminal_size();
-
-    let is_text_prompt = matches!(
-        props.elicitation.as_ref(),
-        Some(Elicitation::TextPrompt { .. })
-    );
-
-    hooks.use_terminal_events(move |event| match event {
-        TerminalEvent::Key(KeyEvent {
-            code,
-            kind,
-            modifiers,
-            ..
-        }) if kind != KeyEventKind::Release => {
-            if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
-                expanded.set(!expanded.get());
-                return;
-            }
-
-            if is_text_prompt {
-                // TextPrompt: Enter submits
-                if code == KeyCode::Enter {
-                    should_submit_text.set(true);
-                }
-            } else {
-                // YesNo: y/n keys
-                match code {
-                    KeyCode::Char('y') => yes_no_answer.set(Some(true)),
-                    KeyCode::Char('n') => yes_no_answer.set(Some(false)),
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    });
-
-    // Check for exit conditions
-    let should_exit = if is_text_prompt {
-        should_submit_text.get()
-    } else {
-        yes_no_answer.get().is_some()
-    };
-
-    if should_exit {
-        let final_response = if is_text_prompt {
-            ElicitationResponse::Text(text_input.to_string())
-        } else if yes_no_answer.get().unwrap() {
-            ElicitationResponse::Yes
-        } else {
-            ElicitationResponse::No
-        };
-
-        if let Some(response_out) = props.response_out.as_mut() {
-            **response_out = Some(final_response);
-        }
-        if let Some(expanded_out) = props.expanded_out.as_mut() {
-            **expanded_out = expanded.get();
-        }
-        system.exit();
-        element!(View)
-    } else {
-        let is_expanded = expanded.get();
-        let prompt_text = match props.elicitation.as_ref() {
-            Some(Elicitation::YesNo { prompt }) => prompt.clone(),
-            Some(Elicitation::TextPrompt { prompt }) => prompt.clone(),
-            None => String::new(),
-        };
-
-        element! {
-            View(flex_direction: FlexDirection::Column, width: width) {
-                #(props.items.iter().flat_map(|items| items.iter()).map(|item| {
-                    render_response_item(item, is_expanded)
-                }))
-                #(props.tool_call.as_ref().map(|call| {
-                    render_elicitation_tool(call, is_expanded)
-                }))
-                #(if is_text_prompt {
-                    element! {
-                        View(flex_direction: FlexDirection::Column) {
-                            View {
-                                Text(content: format!("\u{2753} {}", prompt_text), color: Color::Magenta)
-                            }
-                            View {
-                                Text(content: "> ", color: Color::Magenta)
-                                View(flex_grow: 1.0) {
-                                    TextInput(
-                                        value: text_input.to_string(),
-                                        has_focus: true,
-                                        on_change: move |v| text_input.set(v),
-                                    )
+            element! {
+                View(flex_direction: FlexDirection::Column, width: width) {
+                    #(items_elements)
+                    #(tool_call.map(|call| render_elicitation_tool(call, is_expanded)))
+                    #(if is_text {
+                        element! {
+                            View(flex_direction: FlexDirection::Column) {
+                                View {
+                                    Text(content: format!("\u{2753} {}", prompt_text), color: Color::Magenta)
+                                }
+                                View {
+                                    Text(content: "> ", color: Color::Magenta)
+                                    View(flex_grow: 1.0) {
+                                        TextInput(
+                                            value: input.to_string(),
+                                            has_focus: true,
+                                            on_change: move |v| input.set(v),
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    }.into_any()
-                } else {
-                    element! {
-                        View {
-                            Text(
-                                content: format!("\u{2753} {} [y]es [n]o [Ctrl+O] expand", prompt_text),
-                                color: Color::Magenta,
+                        }.into_any()
+                    } else {
+                        element! {
+                            View {
+                                Text(
+                                    content: format!("\u{2753} {} [y]es [n]o [Ctrl+O] expand", prompt_text),
+                                    color: Color::Magenta,
+                                )
+                            }
+                        }.into_any()
+                    })
+                }
+            }
+        }
+        None if state_ref.turn_complete => {
+            // Post-turn: show items + input prompt
+            element! {
+                View(flex_direction: FlexDirection::Column, width: width) {
+                    #(items_elements)
+                    View {
+                        Text(content: "You> ", color: Color::Green)
+                        View(flex_grow: 1.0) {
+                            TextInput(
+                                value: input.to_string(),
+                                has_focus: true,
+                                on_change: move |v| input.set(v),
                             )
                         }
-                    }.into_any()
-                })
+                    }
+                }
+            }
+        }
+        None => {
+            // Streaming: show items only (live-updating)
+            element! {
+                View(flex_direction: FlexDirection::Column, width: width) {
+                    #(items_elements)
+                }
             }
         }
     }

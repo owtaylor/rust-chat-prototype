@@ -7,29 +7,17 @@ use chat_acp_agent::agent_client_protocol_schema::{
 use chat_acp_agent::sacp::{self, Channel, ClientToAgent, Component, SessionMessage};
 use chat_acp_agent::MockAgent;
 use iocraft::prelude::*;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod components;
 mod stdout_interceptor;
+mod turn_state;
 mod types;
 
-use components::{ApprovalDecision, ChatTurn, ElicitationPrompt, ToolApproval, UserInput};
+use components::{ApprovalDecision, ChatTurn, UserInput};
 use stdout_interceptor::{print_and_record, History, InterceptingWriter};
+use turn_state::TurnEvent;
 use types::{Elicitation, ElicitationResponse, ResponseItem};
-
-/// A permission request forwarded from the `on_receive_request` handler to the main loop.
-struct PermissionReq {
-    request: RequestPermissionRequest,
-    response_tx: tokio::sync::oneshot::Sender<ApprovalDecision>,
-}
-
-/// An elicitation request forwarded from the extension request handler to the main loop.
-struct ElicitationReq {
-    tool_call_id: Arc<str>,
-    elicitation: Elicitation,
-    response_tx: tokio::sync::oneshot::Sender<ElicitationResponse>,
-}
 
 #[tokio::main]
 async fn main() {
@@ -38,128 +26,29 @@ async fn main() {
 
     let history: History = Default::default();
 
-    // Channel for forwarding permission requests from the handler to the main loop
-    let (perm_tx, perm_rx) = tokio::sync::mpsc::unbounded_channel::<PermissionReq>();
-    // Channel for forwarding elicitation requests from the handler to the main loop
-    let (elicit_tx, elicit_rx) = tokio::sync::mpsc::unbounded_channel::<ElicitationReq>();
+    // Shared event sender — set per turn, used by on_receive_request handlers
+    let event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>>> =
+        Arc::new(Mutex::new(None));
 
     let result = ClientToAgent::builder()
         .on_receive_request(
             {
-                let perm_tx = perm_tx.clone();
+                let event_tx = event_tx.clone();
                 async move |request: RequestPermissionRequest,
                             request_cx: sacp::JrRequestCx<RequestPermissionResponse>,
                             _cx: sacp::JrConnectionCx<ClientToAgent>| {
-                    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-                    let options = request.options.clone();
-
-                    if perm_tx
-                        .send(PermissionReq {
-                            request,
-                            response_tx,
-                        })
-                        .is_err()
-                    {
-                        // Main loop gone, auto-approve with first option
-                        let option_id = options[0].option_id.clone();
-                        return request_cx.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Selected(
-                                SelectedPermissionOutcome::new(option_id),
-                            ),
-                        ));
-                    }
-
-                    // Wait for the user's decision from the main loop
-                    let decision = match response_rx.await {
-                        Ok(d) => d,
-                        Err(_) => {
-                            // Main loop dropped, cancel
-                            return request_cx.respond(RequestPermissionResponse::new(
-                                RequestPermissionOutcome::Cancelled,
-                            ));
-                        }
-                    };
-
-                    let option_id = map_decision_to_option_id(&decision, &options);
-                    request_cx.respond(RequestPermissionResponse::new(
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                            option_id,
-                        )),
-                    ))
+                    handle_permission_request(request, request_cx, &event_tx).await
                 }
             },
             sacp::on_receive_request!(),
         )
-        // Catch-all handler for extension method requests (elicitation)
         .on_receive_request(
             {
-                let elicit_tx = elicit_tx.clone();
+                let event_tx = event_tx.clone();
                 async move |request: sacp::UntypedMessage,
                             request_cx: sacp::JrRequestCx<serde_json::Value>,
                             _cx: sacp::JrConnectionCx<ClientToAgent>| {
-                    let method = request.method().to_string();
-                    // UntypedMessage receives the raw wire method, which has
-                    // the `_` prefix that ACP uses for extension methods
-                    if method != "_x-chat-prototype/elicitation" {
-                        // Unknown extension method, respond with error
-                        return request_cx
-                            .respond(serde_json::json!({"error": "unknown method"}));
-                    }
-
-                    let params = request.params().clone();
-                    let tool_call_id: Arc<str> = params
-                        .get("tool_call_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .into();
-                    let prompt = params
-                        .get("prompt")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let elicitation_type = params
-                        .get("elicitation_type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("yes_no");
-
-                    let elicitation = match elicitation_type {
-                        "text_prompt" => Elicitation::TextPrompt { prompt },
-                        _ => Elicitation::YesNo { prompt },
-                    };
-
-                    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-
-                    if elicit_tx
-                        .send(ElicitationReq {
-                            tool_call_id,
-                            elicitation,
-                            response_tx,
-                        })
-                        .is_err()
-                    {
-                        return request_cx.respond(
-                            serde_json::json!({"response_type": "no", "text": null}),
-                        );
-                    }
-
-                    match response_rx.await {
-                        Ok(response) => {
-                            let json_response = match response {
-                                ElicitationResponse::Yes => {
-                                    serde_json::json!({"response_type": "yes"})
-                                }
-                                ElicitationResponse::No => {
-                                    serde_json::json!({"response_type": "no"})
-                                }
-                                ElicitationResponse::Text(text) => {
-                                    serde_json::json!({"response_type": "text", "text": text})
-                                }
-                            };
-                            request_cx.respond(json_response)
-                        }
-                        Err(_) => request_cx
-                            .respond(serde_json::json!({"response_type": "no", "text": null})),
-                    }
+                    handle_elicitation_request(request, request_cx, &event_tx).await
                 }
             },
             sacp::on_receive_request!(),
@@ -182,191 +71,66 @@ async fn main() {
             };
 
             // Chat loop
-            let mut perm_rx = perm_rx;
-            let mut elicit_rx = elicit_rx;
+            let mut expanded = false;
             loop {
                 print_user_message(&user_message, &history);
 
                 // Send prompt via ACP
                 session.send_prompt(&user_message)?;
 
-                // Collect response from ACP session updates
-                let mut items: Vec<ResponseItem> = Vec::new();
-                let mut tool_indices: HashMap<Arc<str>, usize> = HashMap::new();
-                let mut expanded = false;
+                // Create per-turn event channel
+                let (tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+                *event_tx.lock().unwrap() = Some(tx.clone());
 
-                loop {
-                    // biased: prefer session updates so ToolCall notifications are
-                    // always processed before the corresponding permission/elicitation request
+                // Bridge: translate session updates into TurnEvents
+                let bridge = bridge_session_to_events(&mut session, &tx);
+
+                // Render: single ChatTurn component for the entire turn
+                let mut input_out: Option<String> = None;
+                let mut expanded_out = expanded;
+                let mut items_out: Option<Vec<ResponseItem>> = None;
+                {
+                    let mut event_rx_slot = Some(event_rx);
+                    let writer = InterceptingWriter::new(history.clone());
+
+                    let mut el = element! {
+                        ChatTurn(
+                            event_rx: &mut event_rx_slot,
+                            initial_expanded: expanded,
+                            input_out: &mut input_out,
+                            expanded_out: &mut expanded_out,
+                            items_out: &mut items_out,
+                        )
+                    };
+                    let render = el.render_loop().stdout(writer);
+
+                    // Run bridge and render in parallel
+                    tokio::pin!(render);
+                    tokio::pin!(bridge);
                     tokio::select! {
-                        biased;
-                        update = session.read_update() => {
-                            match update? {
-                                SessionMessage::SessionMessage(msg) => {
-                                    sacp::util::MatchMessage::new(msg)
-                                        .if_notification(async |notif: SessionNotification| {
-                                            match notif.update {
-                                                SessionUpdate::AgentMessageChunk(chunk) => {
-                                                    if let ContentBlock::Text(t) = chunk.content {
-                                                        items.push(ResponseItem::Text(t.text));
-                                                    }
-                                                }
-                                                SessionUpdate::ToolCall(tc) => {
-                                                    let idx = items.len();
-                                                    tool_indices.insert(tc.tool_call_id.0.clone(), idx);
-                                                    items.push(ResponseItem::ToolUse {
-                                                        call: types::ToolCall {
-                                                            tool_name: tc.title.clone(),
-                                                            arguments: tc
-                                                                .raw_input
-                                                                .as_ref()
-                                                                .map(|v| v.to_string())
-                                                                .unwrap_or_default(),
-                                                            kind: map_tool_kind(tc.kind),
-                                                        },
-                                                        result: None,
-                                                        status: types::ToolStatus::Pending,
-                                                    });
-                                                }
-                                                SessionUpdate::ToolCallUpdate(tcu) => {
-                                                    if let Some(&idx) =
-                                                        tool_indices.get(&tcu.tool_call_id.0)
-                                                    {
-                                                        if let ResponseItem::ToolUse {
-                                                            status,
-                                                            result,
-                                                            ..
-                                                        } = &mut items[idx]
-                                                        {
-                                                            if let Some(s) = tcu.fields.status {
-                                                                *status = match s {
-                                                                    ToolCallStatus::Pending => {
-                                                                        types::ToolStatus::Pending
-                                                                    }
-                                                                    ToolCallStatus::InProgress => {
-                                                                        types::ToolStatus::InProgress
-                                                                    }
-                                                                    ToolCallStatus::Completed => {
-                                                                        types::ToolStatus::Completed
-                                                                    }
-                                                                    ToolCallStatus::Failed => {
-                                                                        types::ToolStatus::Failed
-                                                                    }
-                                                                    _ => types::ToolStatus::Pending,
-                                                                };
-                                                            }
-                                                            // Extract result text from content
-                                                            if let Some(content) = &tcu.fields.content {
-                                                                let text = extract_result_text(content);
-                                                                if !text.is_empty() {
-                                                                    *result = Some(text);
-                                                                }
-                                                            }
-                                                            // Fallback: extract from raw_output
-                                                            if result.is_none() {
-                                                                if let Some(raw) = &tcu.fields.raw_output {
-                                                                    *result = Some(raw.to_string());
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-                                            Ok(())
-                                        })
-                                        .await
-                                        .otherwise_ignore()?;
-                                }
-                                SessionMessage::StopReason(_) => break,
-                                _ => {}
+                        result = &mut render => { result.ok(); }
+                        result = &mut bridge => {
+                            if let Err(e) = result {
+                                eprintln!("Bridge error: {e}");
                             }
-                        }
-                        perm_req = perm_rx.recv() => {
-                            if let Some(perm_req) = perm_req {
-                                // Find the pending tool call by matching tool_call_id
-                                let tool_call_id = &perm_req.request.tool_call.tool_call_id.0;
-                                let pending_idx = tool_indices.get(tool_call_id).copied();
-                                let pending_call = pending_idx.and_then(|idx| match &items[idx] {
-                                    ResponseItem::ToolUse { call, .. } => Some(call.clone()),
-                                    _ => None,
-                                });
-
-                                if let Some(pending_call) = pending_call {
-                                    // Filter out the pending tool from items to avoid duplication
-                                    let filtered_items: Vec<ResponseItem> = items
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, _)| Some(*i) != pending_idx)
-                                        .map(|(_, item)| item.clone())
-                                        .collect();
-
-                                    match show_approval_and_get_decision(
-                                        &filtered_items,
-                                        &pending_call,
-                                        expanded,
-                                        &history,
-                                    )
-                                    .await
-                                    {
-                                        Some((decision, new_expanded)) => {
-                                            expanded = new_expanded;
-                                            let _ = perm_req.response_tx.send(decision);
-                                        }
-                                        None => {
-                                            // Ctrl+C during approval — deny
-                                            let _ = perm_req.response_tx.send(ApprovalDecision::Deny);
-                                        }
-                                    }
-                                } else {
-                                    // Can't find the tool call, auto-approve
-                                    let _ = perm_req.response_tx.send(ApprovalDecision::Approve);
-                                }
-                            }
-                        }
-                        elicit_req = elicit_rx.recv() => {
-                            if let Some(elicit_req) = elicit_req {
-                                // Find the tool call context
-                                let tool_call = tool_indices
-                                    .get(&elicit_req.tool_call_id)
-                                    .and_then(|&idx| match &items[idx] {
-                                        ResponseItem::ToolUse { call, .. } => Some(call.clone()),
-                                        _ => None,
-                                    });
-
-                                match show_elicitation_and_get_response(
-                                    &items,
-                                    tool_call.as_ref(),
-                                    &elicit_req.elicitation,
-                                    expanded,
-                                    &history,
-                                )
-                                .await
-                                {
-                                    Some((response, new_expanded)) => {
-                                        expanded = new_expanded;
-                                        let _ = elicit_req.response_tx.send(response);
-                                    }
-                                    None => {
-                                        // Ctrl+C during elicitation — send No/empty
-                                        let _ = elicit_req.response_tx.send(ElicitationResponse::No);
-                                    }
-                                }
-                            }
+                            // Bridge done, wait for render to finish (user submits input)
+                            render.await.ok();
                         }
                     }
                 }
 
-                // Show response interactively (with Ctrl+O toggling) + get next input
-                let (next_input, new_expanded) =
-                    match show_response_and_get_input(&items, expanded, &history).await {
-                        Some(result) => result,
-                        None => break,
-                    };
+                // Clear event_tx between turns
+                *event_tx.lock().unwrap() = None;
+
+                // Get final state
+                expanded = expanded_out;
+                let items = items_out.unwrap_or_default();
 
                 // Freeze the response into scrollback
-                print_response(&items, new_expanded, &history);
+                print_response(&items, expanded, &history);
 
+                // Handle next input
+                let next_input = input_out.unwrap_or_default();
                 if next_input.trim().is_empty() {
                     user_message = match get_user_input(&history).await {
                         Some(msg) if !msg.trim().is_empty() => msg,
@@ -421,6 +185,204 @@ fn map_tool_kind(acp_kind: AcpToolKind) -> types::ToolKind {
     }
 }
 
+type EventTx = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>>>;
+
+/// Handle an ACP permission request by forwarding it as a TurnEvent and waiting for the response.
+async fn handle_permission_request(
+    request: RequestPermissionRequest,
+    request_cx: sacp::JrRequestCx<RequestPermissionResponse>,
+    event_tx: &EventTx,
+) -> Result<(), sacp::Error> {
+    let options = request.options.clone();
+    let tool_call_id: Arc<str> = request.tool_call.tool_call_id.0.clone();
+
+    let tx = event_tx.lock().unwrap().clone();
+    if let Some(tx) = tx {
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+        if tx
+            .send(TurnEvent::PermissionRequest {
+                tool_call_id,
+                response_tx,
+            })
+            .is_ok()
+        {
+            let decision = match response_rx.await {
+                Ok(d) => d,
+                Err(_) => {
+                    return request_cx.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                }
+            };
+
+            let option_id = map_decision_to_option_id(&decision, &options);
+            return request_cx.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
+            ));
+        }
+    }
+
+    // No active turn or send failed — auto-approve with first option
+    let option_id = options[0].option_id.clone();
+    request_cx.respond(RequestPermissionResponse::new(
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
+    ))
+}
+
+/// Handle an ACP extension request for elicitation by forwarding it as a TurnEvent.
+async fn handle_elicitation_request(
+    request: sacp::UntypedMessage,
+    request_cx: sacp::JrRequestCx<serde_json::Value>,
+    event_tx: &EventTx,
+) -> Result<(), sacp::Error> {
+    let method = request.method().to_string();
+    if method != "_x-chat-prototype/elicitation" {
+        return request_cx.respond(serde_json::json!({"error": "unknown method"}));
+    }
+
+    let params = request.params().clone();
+    let tool_call_id: Arc<str> = params
+        .get("tool_call_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .into();
+    let prompt = params
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let elicitation_type = params
+        .get("elicitation_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("yes_no");
+
+    let elicitation = match elicitation_type {
+        "text_prompt" => Elicitation::TextPrompt { prompt },
+        _ => Elicitation::YesNo { prompt },
+    };
+
+    let tx = event_tx.lock().unwrap().clone();
+    if let Some(tx) = tx {
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+        if tx
+            .send(TurnEvent::ElicitationRequest {
+                tool_call_id,
+                elicitation,
+                response_tx,
+            })
+            .is_ok()
+        {
+            match response_rx.await {
+                Ok(response) => {
+                    let json_response = match response {
+                        ElicitationResponse::Yes => {
+                            serde_json::json!({"response_type": "yes"})
+                        }
+                        ElicitationResponse::No => {
+                            serde_json::json!({"response_type": "no"})
+                        }
+                        ElicitationResponse::Text(text) => {
+                            serde_json::json!({"response_type": "text", "text": text})
+                        }
+                    };
+                    return request_cx.respond(json_response);
+                }
+                Err(_) => {
+                    return request_cx
+                        .respond(serde_json::json!({"response_type": "no", "text": null}));
+                }
+            }
+        }
+    }
+
+    // No active turn or send failed
+    request_cx.respond(serde_json::json!({"response_type": "no", "text": null}))
+}
+
+/// Bridge session updates from ACP into TurnEvents on the given channel.
+///
+/// Reads session updates in a loop, translating each notification into the
+/// appropriate TurnEvent. Sends TurnComplete and returns when the turn ends.
+async fn bridge_session_to_events(
+    session: &mut sacp::ActiveSession<'_, ClientToAgent>,
+    tx: &tokio::sync::mpsc::UnboundedSender<TurnEvent>,
+) -> Result<(), sacp::Error> {
+    loop {
+        match session.read_update().await? {
+            SessionMessage::SessionMessage(msg) => {
+                let tx = tx.clone();
+                sacp::util::MatchMessage::new(msg)
+                    .if_notification(async |notif: SessionNotification| {
+                        match notif.update {
+                            SessionUpdate::AgentMessageChunk(chunk) => {
+                                if let ContentBlock::Text(t) = chunk.content {
+                                    let _ = tx.send(TurnEvent::TextChunk(t.text));
+                                }
+                            }
+                            SessionUpdate::ToolCall(tc) => {
+                                let id: Arc<str> = tc.tool_call_id.0.clone();
+                                let _ = tx.send(TurnEvent::ToolCall {
+                                    id,
+                                    call: types::ToolCall {
+                                        tool_name: tc.title.clone(),
+                                        arguments: tc
+                                            .raw_input
+                                            .as_ref()
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default(),
+                                        kind: map_tool_kind(tc.kind),
+                                    },
+                                });
+                            }
+                            SessionUpdate::ToolCallUpdate(tcu) => {
+                                let id: Arc<str> = tcu.tool_call_id.0.clone();
+                                let status = tcu
+                                    .fields
+                                    .status
+                                    .map(|s| match s {
+                                        ToolCallStatus::Pending => types::ToolStatus::Pending,
+                                        ToolCallStatus::InProgress => types::ToolStatus::InProgress,
+                                        ToolCallStatus::Completed => types::ToolStatus::Completed,
+                                        ToolCallStatus::Failed => types::ToolStatus::Failed,
+                                        _ => types::ToolStatus::Pending,
+                                    })
+                                    .unwrap_or(types::ToolStatus::Pending);
+
+                                let result_text = tcu
+                                    .fields
+                                    .content
+                                    .as_ref()
+                                    .map(|c| extract_result_text(c))
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| {
+                                        tcu.fields.raw_output.as_ref().map(|raw| raw.to_string())
+                                    });
+
+                                let _ = tx.send(TurnEvent::ToolStatusUpdate {
+                                    id,
+                                    status,
+                                    result: result_text,
+                                });
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .otherwise_ignore()?;
+            }
+            SessionMessage::StopReason(_) => {
+                let _ = tx.send(TurnEvent::TurnComplete);
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn extract_result_text(content: &[ToolCallContent]) -> String {
     let texts: Vec<&str> = content
         .iter()
@@ -465,93 +427,6 @@ async fn get_user_input(history: &History) -> Option<String> {
     .ok();
 
     input
-}
-
-/// Show the response interactively with Ctrl+O toggling, plus a text input prompt.
-/// Returns (user_input, expanded_state) or None on Ctrl+C.
-async fn show_response_and_get_input(
-    response: &Vec<ResponseItem>,
-    initial_expanded: bool,
-    history: &History,
-) -> Option<(String, bool)> {
-    let mut input: Option<String> = None;
-    let mut expanded = initial_expanded;
-    let writer = InterceptingWriter::new(history.clone());
-
-    element! {
-        ChatTurn(
-            response: response,
-            input_out: &mut input,
-            expanded_out: &mut expanded,
-            initial_expanded: initial_expanded,
-        )
-    }
-    .render_loop()
-    .stdout(writer)
-    .await
-    .ok();
-
-    input.map(|text| (text, expanded))
-}
-
-/// Show the approval prompt for a pending tool call.
-/// Returns (decision, expanded_state) or None on Ctrl+C.
-async fn show_approval_and_get_decision(
-    items: &Vec<ResponseItem>,
-    pending_call: &types::ToolCall,
-    initial_expanded: bool,
-    history: &History,
-) -> Option<(ApprovalDecision, bool)> {
-    let mut decision: Option<ApprovalDecision> = None;
-    let mut expanded = initial_expanded;
-    let writer = InterceptingWriter::new(history.clone());
-
-    element! {
-        ToolApproval(
-            items: items,
-            pending_call: pending_call,
-            decision_out: &mut decision,
-            expanded_out: &mut expanded,
-            initial_expanded: initial_expanded,
-        )
-    }
-    .render_loop()
-    .stdout(writer)
-    .await
-    .ok();
-
-    decision.map(|d| (d, expanded))
-}
-
-/// Show the elicitation prompt for a mid-tool question.
-/// Returns (response, expanded_state) or None on Ctrl+C.
-async fn show_elicitation_and_get_response(
-    items: &Vec<ResponseItem>,
-    tool_call: Option<&types::ToolCall>,
-    elicitation: &Elicitation,
-    initial_expanded: bool,
-    history: &History,
-) -> Option<(ElicitationResponse, bool)> {
-    let mut response: Option<ElicitationResponse> = None;
-    let mut expanded = initial_expanded;
-    let writer = InterceptingWriter::new(history.clone());
-
-    element! {
-        ElicitationPrompt(
-            items: items,
-            tool_call: tool_call,
-            elicitation: elicitation,
-            response_out: &mut response,
-            expanded_out: &mut expanded,
-            initial_expanded: initial_expanded,
-        )
-    }
-    .render_loop()
-    .stdout(writer)
-    .await
-    .ok();
-
-    response.map(|r| (r, expanded))
 }
 
 fn print_user_message(msg: &str, history: &History) {
