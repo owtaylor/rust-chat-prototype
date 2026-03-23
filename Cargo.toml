@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "chat-backend",
+    "chat-acp-agent",
     "chat-tui-iocraft",
 ]
 

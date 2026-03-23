@@ -1,4 +1,4 @@
-use chat_backend::{Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolStatus};
+use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall};
 use iocraft::prelude::*;
 
 /// Render a single ResponseItem as an AnyElement, handling expanded/collapsed tool display.
@@ -15,35 +15,27 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
             call,
             result,
             status,
-            elicitation_result,
         } => {
-            let is_denied = *status == ToolStatus::Denied;
-            let status_icon = if is_denied { "\u{2717}" } else { "\u{2713}" };
-            let status_color = if is_denied { Color::Red } else { Color::Green };
+            let icon = call.kind.icon();
+            let status_icon = status.icon();
+            let status_color = status.color();
+            let is_failed = *status == crate::types::ToolStatus::Failed;
 
             if expanded {
                 let result_line = result.as_ref().map(|r| format!("result: {}", r));
-                let elicitation_line = elicitation_result
-                    .as_ref()
-                    .map(|(q, a)| format!("\u{2753} {} \u{2192} {}", q, a));
 
                 element! {
                     View(flex_direction: FlexDirection::Column) {
                         View {
-                            Text(content: format!("\u{1f527} {} ", call.tool_name), color: Color::Yellow)
+                            Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
                             Text(content: status_icon, color: status_color)
-                            #(is_denied.then(|| element! {
-                                Text(content: " [denied]", color: Color::Red)
+                            #(is_failed.then(|| element! {
+                                Text(content: " [failed]", color: Color::Red)
                             }))
                         }
                         View(padding_left: 3) {
                             Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
                         }
-                        #(elicitation_line.map(|e| element! {
-                            View(padding_left: 3) {
-                                Text(content: e, color: Color::Magenta)
-                            }
-                        }))
                         #(result_line.map(|r| element! {
                             View(padding_left: 3) {
                                 Text(content: r, color: Color::DarkGrey)
@@ -53,19 +45,12 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
                 }
                 .into_any()
             } else {
-                let elicitation_summary = elicitation_result
-                    .as_ref()
-                    .map(|(q, a)| format!(" \u{2753} {} \u{2192} {}", q, a));
-
                 element! {
                     View {
-                        Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
+                        Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
                         Text(content: status_icon, color: status_color)
-                        #(is_denied.then(|| element! {
-                            Text(content: " [denied]", color: Color::Red)
-                        }))
-                        #(elicitation_summary.map(|e| element! {
-                            Text(content: e, color: Color::Magenta)
+                        #(is_failed.then(|| element! {
+                            Text(content: " [failed]", color: Color::Red)
                         }))
                     }
                 }
@@ -77,11 +62,12 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
 
 /// Render a pending tool call (awaiting approval)
 fn render_pending_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
+    let icon = call.kind.icon();
     if expanded {
         element! {
             View(flex_direction: FlexDirection::Column) {
                 View {
-                    Text(content: format!("\u{1f527} {} ", call.tool_name), color: Color::Yellow)
+                    Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
                     Text(content: "[pending approval]", color: Color::Cyan)
                 }
                 View(padding_left: 3) {
@@ -93,7 +79,7 @@ fn render_pending_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
     } else {
         element! {
             View {
-                Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
+                Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
                 Text(content: "[pending approval]", color: Color::Cyan)
             }
         }
@@ -324,11 +310,12 @@ pub fn ToolApproval<'a>(
 
 /// Render a tool call that is awaiting an elicitation response
 fn render_elicitation_tool(call: &ToolCall, expanded: bool) -> AnyElement<'static> {
+    let icon = call.kind.icon();
     if expanded {
         element! {
             View(flex_direction: FlexDirection::Column) {
                 View {
-                    Text(content: format!("\u{1f527} {} ", call.tool_name), color: Color::Yellow)
+                    Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
                     Text(content: "[awaiting response]", color: Color::Magenta)
                 }
                 View(padding_left: 3) {
@@ -340,7 +327,7 @@ fn render_elicitation_tool(call: &ToolCall, expanded: bool) -> AnyElement<'stati
     } else {
         element! {
             View {
-                Text(content: format!("\u{1f527} {}(\u{2026}) ", call.tool_name), color: Color::Yellow)
+                Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
                 Text(content: "[awaiting response]", color: Color::Magenta)
             }
         }

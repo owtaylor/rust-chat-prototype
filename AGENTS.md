@@ -19,30 +19,27 @@ Code quality matters, but perfect production-readiness does not. Favor rapid ite
 
 ```
 rust-chat-prototype/
-├── chat-backend/          # Mock LLM backend crate
+├── chat-acp-agent/        # Mock ACP agent crate
 │   └── src/
-│       ├── lib.rs
-│       ├── conversation.rs    # Chat history and state
-│       └── mock_responses.rs  # Canned LLM responses
-├── chat-tui-iocraft/      # iocraft frontend crate
+│       ├── lib.rs             # Component<AgentToClient> + integration tests
+│       ├── mock_agent.rs      # Request handlers, prompt processing, elicitation
+│       └── mock_responses.rs  # Keyword-triggered canned responses
+├── chat-tui-iocraft/      # iocraft TUI client crate
 │   └── src/
-│       ├── main.rs            # Chat loop, frozen output with .print()
-│       └── components.rs      # UserInput component (TextInput + terminal events)
+│       ├── main.rs            # Chat loop, channel bridges, tokio::select! dispatch
+│       ├── components.rs      # iocraft components (UserInput, ChatTurn, ToolApproval, ElicitationPrompt)
+│       ├── types.rs           # Display types (ToolCall, ToolStatus, ResponseItem, etc.)
+│       └── stdout_interceptor.rs  # InterceptingWriter for scrollback preservation
 ```
 
-### Backend Interface
+### How It Works
 
-The `chat-backend` crate should expose:
-- A trait or struct representing the chat backend
-- Methods for sending messages and receiving responses
-- Enums for different message types (user, assistant, tool_call, tool_result, etc.)
-- Callback mechanisms for tool approvals and elicitation
+The TUI client (`ClientToAgent`) and mock agent (`AgentToClient`) communicate via ACP over `Channel::duplex()` in-process. Key flows:
 
-The backend should be **mock-only** for now:
-- No real API calls
-- Deterministic or pseudo-random responses
-- Predefined tool catalog (file operations, web search, calculator, etc.)
-- Configurable delays to simulate streaming
+- **Chat**: Client sends `PromptRequest`, agent streams `SessionNotification` updates (`AgentMessageChunk`, `ToolCall`, `ToolCallUpdate`), ends with `StopReason::EndTurn`
+- **Permissions**: Agent sends `RequestPermissionRequest` → forwarded via `mpsc` channel to main loop → `ToolApproval` component → decision sent back via `oneshot` channel
+- **Elicitation**: Agent sends `UntypedMessage` extension request (`_x-chat-prototype/elicitation`) → same channel pattern → `ElicitationPrompt` component → response sent back
+- **Dispatch**: Main loop uses `biased` `tokio::select!` to process session updates before permission/elicitation requests (avoids race conditions)
 
 ## Guidelines for AI Assistants
 
@@ -55,30 +52,18 @@ The backend should be **mock-only** for now:
 ### Dependencies
 - Be conservative with dependencies
 - Terminal framework: `iocraft` for declarative, React-like component rendering with native inline support
-- Async runtime: `smol` for iocraft's render loop
+- Async runtime: `tokio` (required by sacp)
 - For state management: start simple (in-memory structs), don't over-engineer
-- Look at tools like `inquire`, `dialoguer`, or `gum` for inline interaction patterns
 
 ### Testing
 - Unit tests for backend logic (message handling, tool execution)
 - Manual testing for TUI (it's a visual prototype)
 - Don't obsess over test coverage, but test core state transitions
 
-### Current Phase: Phase 1 (mostly complete)
-Foundation is in place:
-1. Workspace with `chat-backend` and `chat-tui-iocraft` crates
-2. Basic message types and conversation state in backend
-3. Minimal **inline** interface using iocraft:
-   - Single-line text input via iocraft's `TextInput` component
-   - Progressive output rendering via `.print()` (freezes into terminal backlog)
-   - `render_loop()` for interactive input, `system.exit()` to end each turn
-4. Frontend wired to backend for basic chat flow
-
-**Key UI constraint**: Everything must work in **inline mode** - not a full-screen takeover. Study how tools like `gh`, `gum`, and `inquire` handle progressive terminal output.
-
-**Global expansion**: `Ctrl+O` toggles visibility of tool call arguments throughout the current interaction.
-
-**Not in scope yet**: tool calling, approvals, elicitation, streaming
+### Current State
+- Epic 1 (custom mock backend) is complete and has been removed
+- Epic 2 (ACP integration) is complete through Phase 4 (elicitation)
+- See `PLAN.md` for detailed roadmap and what was built
 
 ### Things to Avoid
 - Don't add real LLM API integration (it's intentionally mocked)
