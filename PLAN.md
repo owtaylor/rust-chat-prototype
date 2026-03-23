@@ -2,7 +2,7 @@
 
 ## Overview
 
-Building an inline terminal interface for LLM chat interactions. The project is evolving from a custom mock backend to using the ACP (Agent Communication Protocol) with the `sacp` crate, initially in-process.
+Building an inline terminal interface for LLM chat interactions. The project uses the ACP (Agent Communication Protocol) with the `sacp` crate, and can run against either an in-process mock agent or an external ACP agent process.
 
 ---
 
@@ -22,19 +22,6 @@ Built the foundational inline TUI and a custom mock backend to explore interacti
 
 - **Phase 4 - Elicitation Support**: `Elicitation` enum (`YesNo`/`TextPrompt`), `ElicitationPrompt` component, elicitation results preserved in frozen output, triggered by "delete"/"rename" keywords.
 
-### Unfinished from Epic 1
-
-- **Phase 5 - Streaming and Polish** was planned but not started:
-  - Streaming simulation (token-by-token with configurable delay)
-  - Syntax highlighting for code blocks
-  - Status indicators (spinner, waiting, done)
-  - Keyboard shortcut help/discoverability
-  - Line wrapping and formatting improvements
-
-- **Future enhancements** (deferred):
-  - Multi-line text input (iocraft multiline is fixed-height)
-  - Cursor movement within input
-
 ### Key Technical Decisions from Epic 1
 
 - **iocraft** over ratatui — ratatui lacks variable-height inline viewport support
@@ -45,155 +32,95 @@ Built the foundational inline TUI and a custom mock backend to explore interacti
 
 ---
 
-## Epic 2: ACP Protocol Integration
+## Epic 2: ACP Protocol Integration (COMPLETE)
 
-**Goal**: Replace the custom `chat-backend` with an ACP-based backend using the `sacp` crate, initially running in-process via `Channel::duplex()`.
+Replaced the custom `chat-backend` with an ACP-based backend using the `sacp` crate. The mock agent (`MockAgent`) implements `Component<AgentToClient>` and communicates with the TUI client via `Channel::duplex()` in-process.
 
-### Background: How ACP/sacp Works
+### What was built
 
-ACP is a JSON-RPC protocol between **clients** (editors/UIs) and **agents** (AI backends). Key concepts:
+- **Phase 1 - Minimal In-Process ACP Chat**: Switched async runtime from `smol` to `tokio` (sacp requirement). Created `chat-acp-agent` crate with `MockAgent` implementing `Component<AgentToClient>`. Wired `ClientToAgent` ↔ `MockAgent` via `Channel::duplex()`. Basic prompt→response flow with `AgentMessageChunk` streaming. Integration tests for prompt and tool-call flows.
 
-- **Links**: Directional connection types — `ClientToAgent` (our TUI) and `AgentToClient` (mock agent)
-- **Components**: Anything implementing `Component<L>` can be composed. `Channel::duplex()` provides in-process transport.
-- **Sessions**: Multi-turn conversations managed via `SessionBuilder` → `ActiveSession`. Client sends `PromptRequest`, agent streams back `SessionNotification` updates.
-- **Session updates** (`SessionUpdate` enum): `AgentMessageChunk` (streamed text), `ToolCall` (new tool), `ToolCallUpdate` (status/result changes), `AgentThoughtChunk`, `Plan`, etc.
-- **Tool calls**: Agent sends `SessionUpdate::ToolCall` with a `ToolCallId`, then `SessionUpdate::ToolCallUpdate` to update status/content. Tools have `ToolKind` (read/edit/execute/etc.) and `ToolCallStatus` (pending/in_progress/completed/failed).
-- **Permissions**: Agent sends `RequestPermissionRequest` (agent→client request) with `PermissionOption` list (allow_once/allow_always/reject_once/reject_always). Client responds with selected option.
-- **Extensibility**: `ExtRequest`/`ExtNotification` for custom methods. All types have `_meta: Option<Meta>` for arbitrary metadata.
-- **No elicitation in ACP**: The protocol has no built-in concept of mid-tool questions to the user. We'll need extension messages for this.
+- **Phase 2 - Tool Calls via ACP**: Mock agent sends `SessionUpdate::ToolCall` and `ToolCallUpdate` with proper status transitions (pending → in_progress → completed/failed). Frontend renders tool calls with kind-based icons, collapsed/expanded views, and status indicators.
 
-### Phase 1: Minimal In-Process ACP Chat
+- **Phase 3 - Permission Requests**: Channel-based bridge between `on_receive_request` handler and main loop using `mpsc` + `oneshot` channels. `biased` `tokio::select!` ensures `ToolCall` notifications process before permission requests. Reused `ToolApproval` component with hotkey mapping to `PermissionOptionKind`.
 
-**Goal**: Get basic prompt→response working over ACP in-process.
+- **Phase 4 - Elicitation via Extension Messages**: Custom `_x-chat-prototype/elicitation` extension method (ACP has no built-in elicitation). Same channel bridge pattern as permissions. "delete" keyword → YesNo, "rename" keyword → TextPrompt.
 
-- [x] Create `chat-acp-agent` crate with `sacp` and `agent-client-protocol-schema` dependencies
-- [x] Implement mock agent as `Component<AgentToClient>` (`MockAgent` in `chat-acp-agent`)
-  - [x] Handle `InitializeRequest` → return capabilities
-  - [x] Handle `NewSessionRequest` → create session with UUID, return `SessionId`
-  - [x] Handle `PromptRequest` → send `SessionNotification` with `AgentMessageChunk` text, then respond with `PromptResponse` + `StopReason::EndTurn`
-  - [x] Keyword-triggered canned responses (reuse Epic 1 patterns via `mock_responses.rs`)
-  - [x] Tool calls with `ToolCall`/`ToolCallUpdate` notifications (pending → in_progress → completed)
-  - [x] Permission requests via `RequestPermissionRequest` with allow/always/reject options
-  - [x] `cx.spawn()` for prompt handling to avoid dispatch loop deadlock
-- [x] Integration tests verifying basic prompt and tool-call-with-permission flows
-- [x] Switch async runtime from `smol` to `tokio` (sacp requires tokio)
-  - [x] iocraft's `render_loop()` is runtime-agnostic (returns `Future`), works with tokio directly
-  - [x] Defined local display types in `types.rs` (decoupled from `chat-backend`)
-- [x] Wire to existing iocraft TUI (adapt `main.rs` chat loop)
-  - [x] `ClientToAgent::builder()` with auto-approve handler for permission requests
-  - [x] Connect via `Channel::duplex()`, initialize, create session
-  - [x] On user input: `session.send_prompt(text)`, read updates via `session.read_update()` loop
-  - [x] Display `AgentMessageChunk` text inline as it arrives
-  - [x] Track `ToolCall`/`ToolCallUpdate` notifications (mapped to local `ResponseItem` types)
+- **Phase 5 - Streaming and Polish**: Word-by-word streaming with ~30ms delay via `stream_text_chunks()`. `AgentThoughtChunk` support with dimmed "Thinking>" prefix. Animated braille spinner for in-progress tools. `StopReason` handling with colored indicators for non-normal stops. Event-driven `ChatTurn` component with `TurnState` model and `TurnEvent` enum.
 
-**Success Criteria**: Type a message, see a canned response appear, all via ACP in-process.
+### Key Technical Decisions from Epic 2
 
-### Phase 2: Tool Calls via ACP (COMPLETE)
+- **Event-driven architecture**: Single `ChatTurn` component per turn, driven by `TurnEvent` enum through `TurnState` model. Bridge async translates session updates to events.
+- **Channel bridge pattern**: `on_receive_request` handlers forward to main loop via `mpsc`, responses return via `oneshot`. Shared `Arc<Mutex<Option<UnboundedSender>>>` set per turn.
+- **`use_future` for event loop**: Runs once on first render, captures `Arc<Mutex<TurnState>>` + version counter for change detection.
+- **Extension messages for elicitation**: ACP lacks built-in elicitation; custom extension method fills the gap.
 
-**Goal**: Display tool calls using ACP's native `ToolCall`/`ToolCallUpdate` types.
+---
 
-- [x] Mock agent sends `SessionUpdate::ToolCall` (with `ToolCallId`, `title`, `kind`, `raw_input`)
-- [x] Mock agent sends `SessionUpdate::ToolCallUpdate` to set status to `InProgress` then `Completed` with `content`/`raw_output`
-- [x] Frontend renders tool calls from ACP types
-  - [x] Map `ToolKind` to display icons
-  - [x] Collapsed: title + status indicator
-  - [x] Expanded (`Ctrl+O`): show `raw_input` and `content`/`raw_output`
-  - [x] Status transitions: pending → in_progress → completed/failed
-- [x] Multi-tool sequences (agent sends multiple tool calls before `EndTurn`)
+## Epic 3: External ACP Agent Support
 
-### Phase 3: Permission Requests (Tool Approval) (COMPLETE)
+**Goal**: Support connecting to real ACP agents, in addition to the existing in-process mock agent.
 
-**Goal**: Handle `RequestPermissionRequest` for interactive tool approval.
+### Phase 1: Stdio Subprocess Transport (COMPLETE)
 
-- [x] Mock agent sends `RequestPermissionRequest` before executing sensitive tools
-  - [x] Include `PermissionOption` entries: allow_once, allow_always, reject_once
-- [x] Channel-based bridge between `on_receive_request` handler and main loop
-  - [x] `mpsc::unbounded_channel` carries `PermissionReq` (request + oneshot sender) to main loop
-  - [x] `oneshot` channel carries user's `ApprovalDecision` back to handler
-  - [x] `biased` `tokio::select!` ensures `ToolCall` notifications are processed before permission requests (avoids race condition with auto-approval)
-- [x] Client handler receives permission request, presents approval UI
-  - [x] Reuse `ToolApproval` component from Epic 1
-  - [x] Map hotkeys: `a` → allow_once, `A` → allow_always, `d` → reject_once
-  - [x] Map `ApprovalDecision` → `PermissionOptionKind` → `PermissionOptionId`
-  - [x] Respond with `RequestPermissionResponse` containing selected `PermissionOptionId`
-- [x] Agent processes response: continues on approve, marks failed on deny
-- [x] Expansion state (`Ctrl+O`) preserved across approval prompts
-- [x] Pending tool filtered from items list to avoid duplicate display in approval prompt
+Spawn an external ACP agent as a child process and communicate via stdio using sacp's `ByteStreams`.
 
-### Phase 4: Elicitation via Extension Messages (COMPLETE)
+- [x] Add `clap` for CLI argument parsing: `--agent "<command>"` to spawn a subprocess, no args for mock
+- [x] `--agent` takes a quoted shell command string, parsed with `shlex` (e.g. `--agent "npx -y -- @google/gemini-cli@latest --experimental-acp"`)
+- [x] Extract shared `ClientToAgent` builder setup into `run_client()` function
+- [x] Subprocess mode: spawn via `tokio::process::Command`, pipe stdin/stdout into `ByteStreams`, pass to `run_until()`
+- [x] Client-side code (event bridge, ChatTurn, TurnState, all UI) is completely unchanged
 
-**Goal**: Support mid-tool questions to the user using ACP extension messages.
+### Phase 2: WebSocket Transport for Goose
 
-ACP has no built-in elicitation. Uses custom extension method `_x-chat-prototype/elicitation`.
+goose-acp-server uses HTTP/WebSocket (not stdio). WebSocket upgrade on GET `/acp` at `localhost:3284`.
 
-- [x] Extension request: wire method `_x-chat-prototype/elicitation` (sent via `UntypedMessage`)
-  - Agent→Client request with fields: `session_id`, `tool_call_id`, `elicitation_type` (`"yes_no"` | `"text_prompt"`), `prompt`
-  - Client responds with: `response_type` (`"yes"` | `"no"` | `"text"`), `text` (for text_prompt)
-- [x] Mock agent sends extension request after tool approval, before completing tool
-  - [x] `PlannedElicitation` enum with `YesNo` and `TextPrompt` variants
-  - [x] Tool result and follow-up text vary based on user's elicitation response
-  - [x] "delete" keyword → YesNo confirmation; "rename" keyword → TextPrompt for new name
-- [x] Client handler: `on_receive_request` for `UntypedMessage` (catch-all after permission handler)
-  - [x] Channel-based bridge (same pattern as permissions): `mpsc` + `oneshot`
-  - [x] Third branch in `biased` `tokio::select!` loop handles elicitation requests
-  - [x] Reuses `ElicitationPrompt` component from Epic 1
-- [x] All Epic 1 components now wired up — no dead code warnings
+- [ ] Add `tokio-tungstenite` dependency
+- [ ] Create custom `Component<AgentToClient>` that bridges WebSocket messages to/from a `Channel`
+- [ ] Add `--url <URL>` CLI option (e.g. `--url ws://localhost:3284/acp`)
+- [ ] Each WebSocket message is a single JSON-RPC message — bridge to sacp's `Channel` type
 
-### Phase 5: Streaming and Polish (COMPLETE)
+### Phase 3: Robustness
 
-**Goal**: Take advantage of ACP's streaming model for realistic display.
-
-- [x] Agent sends `AgentMessageChunk` updates incrementally (word-by-word with ~30ms delay)
-  - [x] `stream_text_chunks()` splits on whitespace boundaries, sends each as separate chunk
-  - [x] `TurnState::apply` consolidates consecutive `TextChunk`s by appending to last `ResponseItem::Text`
-- [x] Tool call status transitions with realistic delays
-  - [x] `TOOL_INPUT_DELAY` (200ms) before Pending → InProgress
-  - [x] `TOOL_EXECUTION_DELAY` (500ms) simulating tool work before InProgress → Completed
-- [x] `AgentThoughtChunk` support (display thinking/reasoning separately)
-  - [x] `PlannedItem::Thought` variant; "think" keyword trigger; thoughts added to "refactor"/"fix" flow
-  - [x] Agent sends `SessionUpdate::AgentThoughtChunk` with word-by-word streaming
-  - [x] `ResponseItem::Thought` + `TurnEvent::ThoughtChunk` with consolidation
-  - [x] Rendered with dimmed "Thinking>" prefix in both live and frozen output
-- [x] Animated spinner for in-progress tools
-  - [x] `Spinner` iocraft component with braille frames cycling at 80ms
-  - [x] Replaces static hourglass icon during `InProgress` status in live rendering
-  - [x] Frozen output uses static icons (no spinner in scrollback)
-- [x] Proper handling of `StopReason` variants
-  - [x] `TurnEvent::TurnComplete` carries `StopReason`; `TurnState` tracks `stop_reason`
-  - [x] `PlannedResponse` struct wraps items + stop_reason (defaults to `EndTurn`)
-  - [x] "maxed" keyword triggers `StopReason::MaxTokens`
-  - [x] Non-normal stop reasons display colored indicators (`[max tokens reached]`, `[refused]`, etc.)
-  - [x] "help" response updated to list new keywords ("think", "maxed")
-
-**Success Criteria**: Responses stream naturally, tool status updates in real-time.
+- [ ] Handle agent process exit / WebSocket disconnection gracefully
+- [ ] Surface agent-side errors to the user
+- [ ] Degrade gracefully when agent doesn't support custom elicitation extension
+- [ ] `--verbose` flag for debug output / agent stderr passthrough
 
 ### Architecture Notes
 
 ```
-chat-tui-iocraft (binary)          chat-acp-agent (library)
-┌──────────────────────┐           ┌──────────────────────┐
-│  ClientToAgent       │           │  AgentToClient       │
-│  ┌────────────────┐  │  Channel  │  ┌────────────────┐  │
-│  │ Session mgmt   │◄─┼──duplex──┼──►│ MockAgent      │  │
-│  │ Permission UI  │  │           │  │ Canned responses│  │
-│  │ Elicitation UI │  │           │  │ Tool simulation │  │
-│  │ Notif handler  │  │           │  │ Extension msgs  │  │
-│  └────────────────┘  │           │  └────────────────┘  │
-│  iocraft TUI         │           │                      │
-└──────────────────────┘           └──────────────────────┘
+cargo run                          cargo run -- --agent "goose-acp"
+┌─────────────────┐                ┌─────────────────┐
+│ ClientToAgent    │                │ ClientToAgent    │
+│  (same setup)   │                │  (same setup)    │
+│                 │                │                  │
+│ Channel::duplex │                │ ByteStreams      │
+│       ↕         │                │   stdin/stdout   │
+│ MockAgent       │                │       ↕          │
+│  (in-process)   │                │ agent process    │
+└─────────────────┘                │  (subprocess)    │
+                                   └─────────────────┘
+
+cargo run -- --url ws://localhost:3284/acp
+┌─────────────────┐
+│ ClientToAgent    │
+│  (same setup)   │
+│                 │
+│ WsTransport     │
+│   websocket     │
+│       ↕         │
+│ goose-acp-server│
+│  (external)     │
+└─────────────────┘
 ```
 
-**Key design choice**: The `chat-acp-agent` crate implements `Component<AgentToClient>` — a mock ACP agent (`MockAgent`). The `chat-backend` crate is preserved from Epic 1 but unused in Epic 2. The TUI crate is the ACP client. They communicate via `Channel::duplex()` in-process, but the architecture supports swapping to stdio/network transport later.
-
-**Runtime change**: sacp requires `tokio`. We'll need to either:
-- Switch iocraft's render loop to run within tokio (check if iocraft supports this), or
-- Run the ACP connection in a separate tokio runtime and bridge with channels
+The client-side code is completely unchanged across all three modes. Only the transport setup in `main()` differs.
 
 ---
 
 ## Non-Goals / Out of Scope
 
-- Real LLM API integration (backend is mocked/simulated)
 - Persistent storage / conversation history across sessions
 - Multi-conversation management
 - Configuration files or settings UI

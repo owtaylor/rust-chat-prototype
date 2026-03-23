@@ -3,10 +3,13 @@ use chat_acp_agent::agent_client_protocol_schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, ToolCallContent,
 };
-use chat_acp_agent::sacp::{self, Channel, ClientToAgent, Component, SessionMessage};
+use chat_acp_agent::sacp::{self, ByteStreams, Channel, ClientToAgent, Component, SessionMessage};
 use chat_acp_agent::MockAgent;
+use clap::Parser;
 use iocraft::prelude::*;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 mod components;
 mod stdout_interceptor;
@@ -20,18 +23,23 @@ use types::{
     Elicitation, ElicitationResponse, ResponseItem, ToolCallStatus, ToolCallStatusExt, ToolKindExt,
 };
 
-#[tokio::main]
-async fn main() {
-    let (client_channel, agent_channel) = Channel::duplex();
-    tokio::spawn(MockAgent.serve(agent_channel));
+#[derive(Parser)]
+#[command(name = "chat", about = "Chat prototype with ACP agents")]
+struct Cli {
+    /// Spawn an external ACP agent subprocess (shell command string)
+    #[arg(long)]
+    agent: Option<String>,
+}
 
-    let history: History = Default::default();
-
-    // Shared event sender — set per turn, used by on_receive_request handlers
-    let event_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>>> =
-        Arc::new(Mutex::new(None));
-
-    let result = ClientToAgent::builder()
+/// Build a configured `ClientToAgent` builder with request handlers, then run it
+/// with the given transport and chat loop.
+async fn run_client(
+    event_tx: &EventTx,
+    transport: impl Component<sacp::AgentToClient>,
+    history: History,
+) -> Result<(), sacp::Error> {
+    let event_tx_clone = event_tx.clone();
+    ClientToAgent::builder()
         .on_receive_request(
             {
                 let event_tx = event_tx.clone();
@@ -54,105 +62,167 @@ async fn main() {
             },
             sacp::on_receive_request!(),
         )
-        .run_until(client_channel, async move |cx| {
-            // Initialize the ACP connection
-            cx.send_request(InitializeRequest::new(ProtocolVersion::LATEST))
-                .block_task()
-                .await?;
-
-            // Create a session
-            let mut session = cx.build_session_cwd()?.block_task().start_session().await?;
-
-            print_welcome(&history);
-
-            // First turn: get user input
-            let mut user_message = match get_user_input(&history).await {
-                Some(msg) if !msg.trim().is_empty() => msg,
-                Some(_) | None => return Ok(()),
-            };
-
-            // Chat loop
-            let mut expanded = false;
-            loop {
-                print_user_message(&user_message, &history);
-
-                // Send prompt via ACP
-                session.send_prompt(&user_message)?;
-
-                // Create per-turn event channel
-                let (tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
-                *event_tx.lock().unwrap() = Some(tx.clone());
-
-                // Bridge: translate session updates into TurnEvents
-                let bridge = bridge_session_to_events(&mut session, &tx);
-
-                // Render: single ChatTurn component for the entire turn
-                let mut input_out: Option<String> = None;
-                let mut expanded_out = expanded;
-                let mut items_out: Option<Vec<ResponseItem>> = None;
-                let mut stop_reason_out: Option<StopReason> = None;
-                {
-                    let mut event_rx_slot = Some(event_rx);
-                    let writer = InterceptingWriter::new(history.clone());
-
-                    let mut el = element! {
-                        ChatTurn(
-                            event_rx: &mut event_rx_slot,
-                            initial_expanded: expanded,
-                            input_out: &mut input_out,
-                            expanded_out: &mut expanded_out,
-                            items_out: &mut items_out,
-                            stop_reason_out: &mut stop_reason_out,
-                        )
-                    };
-                    let render = el.render_loop().stdout(writer);
-
-                    // Run bridge and render in parallel
-                    tokio::pin!(render);
-                    tokio::pin!(bridge);
-                    tokio::select! {
-                        result = &mut render => { result.ok(); }
-                        result = &mut bridge => {
-                            if let Err(e) = result {
-                                eprintln!("Bridge error: {e}");
-                            }
-                            // Bridge done, wait for render to finish (user submits input)
-                            render.await.ok();
-                        }
-                    }
-                }
-
-                // Clear event_tx between turns
-                *event_tx.lock().unwrap() = None;
-
-                // Get final state
-                expanded = expanded_out;
-                let items = items_out.unwrap_or_default();
-
-                // Freeze the response into scrollback
-                print_response(&items, expanded, stop_reason_out.as_ref(), &history);
-
-                // Handle next input
-                let next_input = input_out.unwrap_or_default();
-                if next_input.trim().is_empty() {
-                    user_message = match get_user_input(&history).await {
-                        Some(msg) if !msg.trim().is_empty() => msg,
-                        Some(_) => continue,
-                        None => break,
-                    };
-                    continue;
-                }
-
-                user_message = next_input;
-            }
-
-            Ok(())
+        .run_until(transport, async move |cx| {
+            chat_loop(cx, history, event_tx_clone).await
         })
-        .await;
+        .await
+}
+
+/// The main chat loop, used as the closure for `run_until()`.
+async fn chat_loop(
+    cx: sacp::JrConnectionCx<ClientToAgent>,
+    history: History,
+    event_tx: EventTx,
+) -> Result<(), sacp::Error> {
+    // Initialize the ACP connection
+    cx.send_request(InitializeRequest::new(ProtocolVersion::LATEST))
+        .block_task()
+        .await?;
+
+    // Create a session
+    let mut session = cx.build_session_cwd()?.block_task().start_session().await?;
+
+    print_welcome(&history);
+
+    // First turn: get user input
+    let mut user_message = match get_user_input(&history).await {
+        Some(msg) if !msg.trim().is_empty() => msg,
+        Some(_) | None => return Ok(()),
+    };
+
+    // Chat loop
+    let mut expanded = false;
+    loop {
+        print_user_message(&user_message, &history);
+
+        // Send prompt via ACP
+        session.send_prompt(&user_message)?;
+
+        // Create per-turn event channel
+        let (tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        *event_tx.lock().unwrap() = Some(tx.clone());
+
+        // Bridge: translate session updates into TurnEvents
+        let bridge = bridge_session_to_events(&mut session, &tx);
+
+        // Render: single ChatTurn component for the entire turn
+        let mut input_out: Option<String> = None;
+        let mut expanded_out = expanded;
+        let mut items_out: Option<Vec<ResponseItem>> = None;
+        let mut stop_reason_out: Option<StopReason> = None;
+        {
+            let mut event_rx_slot = Some(event_rx);
+            let writer = InterceptingWriter::new(history.clone());
+
+            let mut el = element! {
+                ChatTurn(
+                    event_rx: &mut event_rx_slot,
+                    initial_expanded: expanded,
+                    input_out: &mut input_out,
+                    expanded_out: &mut expanded_out,
+                    items_out: &mut items_out,
+                    stop_reason_out: &mut stop_reason_out,
+                )
+            };
+            let render = el.render_loop().stdout(writer);
+
+            // Run bridge and render in parallel
+            tokio::pin!(render);
+            tokio::pin!(bridge);
+            tokio::select! {
+                result = &mut render => { result.ok(); }
+                result = &mut bridge => {
+                    if let Err(e) = result {
+                        eprintln!("Bridge error: {e}");
+                    }
+                    // Bridge done, wait for render to finish (user submits input)
+                    render.await.ok();
+                }
+            }
+        }
+
+        // Clear event_tx between turns
+        *event_tx.lock().unwrap() = None;
+
+        // Get final state
+        expanded = expanded_out;
+        let items = items_out.unwrap_or_default();
+
+        // Freeze the response into scrollback
+        print_response(&items, expanded, stop_reason_out.as_ref(), &history);
+
+        // Handle next input
+        let next_input = input_out.unwrap_or_default();
+        if next_input.trim().is_empty() {
+            user_message = match get_user_input(&history).await {
+                Some(msg) if !msg.trim().is_empty() => msg,
+                Some(_) => continue,
+                None => break,
+            };
+            continue;
+        }
+
+        user_message = next_input;
+    }
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+
+    let history: History = Default::default();
+
+    // Shared event sender — set per turn, used by on_receive_request handlers
+    let event_tx: EventTx = Arc::new(Mutex::new(None));
+
+    let result = match cli.agent {
+        Some(agent_cmd) => run_subprocess_agent(agent_cmd, history, event_tx).await,
+        None => run_mock_agent(history, event_tx).await,
+    };
 
     if let Err(e) = result {
         eprintln!("Error: {e}");
     }
+}
+
+/// Run with the in-process mock agent (default, no args).
+async fn run_mock_agent(history: History, event_tx: EventTx) -> Result<(), sacp::Error> {
+    let (client_channel, agent_channel) = Channel::duplex();
+    tokio::spawn(MockAgent.serve(agent_channel));
+
+    run_client(&event_tx, client_channel, history).await
+}
+
+/// Run with an external ACP agent subprocess via stdio.
+async fn run_subprocess_agent(
+    agent_cmd: String,
+    history: History,
+    event_tx: EventTx,
+) -> Result<(), sacp::Error> {
+    let args = shlex::split(&agent_cmd).ok_or_else(|| {
+        sacp::Error::new(-1, format!("failed to parse agent command: {agent_cmd}"))
+    })?;
+
+    if args.is_empty() {
+        return Err(sacp::Error::new(-1, "agent command is empty"));
+    }
+
+    let mut child = tokio::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| sacp::Error::new(-1, format!("failed to spawn agent: {e}")))?;
+
+    let child_stdin = child.stdin.take().expect("stdin was piped");
+    let child_stdout = child.stdout.take().expect("stdout was piped");
+
+    let transport = ByteStreams::new(child_stdin.compat_write(), child_stdout.compat());
+
+    run_client(&event_tx, transport, history).await
 }
 
 /// Map an `ApprovalDecision` to the corresponding `PermissionOptionId` from the request's options.
