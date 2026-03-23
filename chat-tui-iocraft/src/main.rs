@@ -3,9 +3,12 @@ use chat_acp_agent::agent_client_protocol_schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, ToolCallContent,
 };
-use chat_acp_agent::sacp::{self, ByteStreams, Channel, ClientToAgent, Component, SessionMessage};
+use chat_acp_agent::sacp::{
+    self, ByteStreams, Channel, ClientToAgent, Component, Lines, SessionMessage,
+};
 use chat_acp_agent::MockAgent;
 use clap::Parser;
+use futures::{SinkExt, StreamExt};
 use iocraft::prelude::*;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -27,8 +30,12 @@ use types::{
 #[command(name = "chat", about = "Chat prototype with ACP agents")]
 struct Cli {
     /// Spawn an external ACP agent subprocess (shell command string)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "url")]
     agent: Option<String>,
+
+    /// Connect to an ACP agent via WebSocket URL (e.g. ws://localhost:3284/acp)
+    #[arg(long, conflicts_with = "agent")]
+    url: Option<String>,
 }
 
 /// Build a configured `ClientToAgent` builder with request handlers, then run it
@@ -177,9 +184,10 @@ async fn main() {
     // Shared event sender — set per turn, used by on_receive_request handlers
     let event_tx: EventTx = Arc::new(Mutex::new(None));
 
-    let result = match cli.agent {
-        Some(agent_cmd) => run_subprocess_agent(agent_cmd, history, event_tx).await,
-        None => run_mock_agent(history, event_tx).await,
+    let result = match (cli.agent, cli.url) {
+        (Some(agent_cmd), _) => run_subprocess_agent(agent_cmd, history, event_tx).await,
+        (_, Some(url)) => run_websocket_agent(url, history, event_tx).await,
+        (None, None) => run_mock_agent(history, event_tx).await,
     };
 
     if let Err(e) = result {
@@ -221,6 +229,45 @@ async fn run_subprocess_agent(
     let child_stdout = child.stdout.take().expect("stdout was piped");
 
     let transport = ByteStreams::new(child_stdin.compat_write(), child_stdout.compat());
+
+    run_client(&event_tx, transport, history).await
+}
+
+/// Run with an external ACP agent via WebSocket.
+async fn run_websocket_agent(
+    url: String,
+    history: History,
+    event_tx: EventTx,
+) -> Result<(), sacp::Error> {
+    use tokio_tungstenite::tungstenite;
+
+    let (ws_stream, _response) = tokio_tungstenite::connect_async(&url)
+        .await
+        .map_err(|e| sacp::Error::new(-1, format!("failed to connect to {url}: {e}")))?;
+
+    let (ws_sink, ws_source) = ws_stream.split();
+
+    // Adapt WebSocket sink to futures::Sink<String, Error = io::Error>
+    let outgoing = ws_sink
+        .with(|msg: String| async move {
+            Ok::<_, tungstenite::Error>(tungstenite::Message::Text(msg.into()))
+        })
+        .sink_map_err(std::io::Error::other);
+
+    // Adapt WebSocket stream to futures::Stream<Item = io::Result<String>>
+    let incoming = ws_source.filter_map(|result| async move {
+        match result {
+            Ok(tungstenite::Message::Text(text)) => Some(Ok(text.to_string())),
+            Ok(tungstenite::Message::Close(_)) | Err(_) => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "WebSocket closed",
+            ))),
+            // Ignore ping/pong/binary/frame
+            Ok(_) => None,
+        }
+    });
+
+    let transport = Lines::new(outgoing, incoming);
 
     run_client(&event_tx, transport, history).await
 }

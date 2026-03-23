@@ -71,14 +71,14 @@ Spawn an external ACP agent as a child process and communicate via stdio using s
 - [x] Subprocess mode: spawn via `tokio::process::Command`, pipe stdin/stdout into `ByteStreams`, pass to `run_until()`
 - [x] Client-side code (event bridge, ChatTurn, TurnState, all UI) is completely unchanged
 
-### Phase 2: WebSocket Transport for Goose
+### Phase 2: WebSocket Transport for Goose (COMPLETE)
 
 goose-acp-server uses HTTP/WebSocket (not stdio). WebSocket upgrade on GET `/acp` at `localhost:3284`.
 
-- [ ] Add `tokio-tungstenite` dependency
-- [ ] Create custom `Component<AgentToClient>` that bridges WebSocket messages to/from a `Channel`
-- [ ] Add `--url <URL>` CLI option (e.g. `--url ws://localhost:3284/acp`)
-- [ ] Each WebSocket message is a single JSON-RPC message — bridge to sacp's `Channel` type
+- [x] Add `tokio-tungstenite` and `futures` dependencies
+- [x] Bridge WebSocket messages to sacp's `Lines` transport (Sink + Stream adapters)
+- [x] Add `--url <URL>` CLI option (e.g. `--url ws://localhost:3284/acp`)
+- [x] Each WebSocket text message maps directly to a JSON-RPC line
 
 ### Phase 3: Robustness
 
