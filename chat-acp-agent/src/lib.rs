@@ -42,8 +42,8 @@ mod tests {
 
                 session.send_prompt("hello")?;
 
-                // Read updates until stop reason
-                let mut got_text = false;
+                // Read updates until stop reason, collecting all text chunks
+                let mut full_text = String::new();
                 loop {
                     match session.read_update().await? {
                         SessionMessage::SessionMessage(msg) => {
@@ -51,8 +51,7 @@ mod tests {
                                 .if_notification(async |notif: SessionNotification| {
                                     if let SessionUpdate::AgentMessageChunk(chunk) = &notif.update {
                                         if let ContentBlock::Text(text) = &chunk.content {
-                                            assert!(text.text.contains("mock ACP agent"));
-                                            got_text = true;
+                                            full_text.push_str(&text.text);
                                         }
                                     }
                                     Ok(())
@@ -68,7 +67,10 @@ mod tests {
                     }
                 }
 
-                assert!(got_text, "should have received text from agent");
+                assert!(
+                    full_text.contains("mock ACP agent"),
+                    "should have received text containing 'mock ACP agent', got: {full_text}"
+                );
                 Ok(())
             })
             .await

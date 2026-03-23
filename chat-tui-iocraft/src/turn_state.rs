@@ -7,12 +7,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+pub use chat_acp_agent::agent_client_protocol_schema::StopReason;
+
 use crate::components::ApprovalDecision;
 use crate::types::{Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolCallStatus};
 
 /// Events that drive the turn state machine.
 pub enum TurnEvent {
     TextChunk(String),
+    ThoughtChunk(String),
     ToolCall {
         id: Arc<str>,
         call: ToolCall,
@@ -31,7 +34,7 @@ pub enum TurnEvent {
         elicitation: Elicitation,
         response_tx: oneshot::Sender<ElicitationResponse>,
     },
-    TurnComplete,
+    TurnComplete(StopReason),
 }
 
 /// A pending interaction waiting for user input.
@@ -78,6 +81,7 @@ pub struct TurnState {
     pub tool_indices: HashMap<Arc<str>, usize>,
     pub pending_interactions: Vec<PendingInteraction>,
     pub turn_complete: bool,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl TurnState {
@@ -87,6 +91,7 @@ impl TurnState {
             tool_indices: HashMap::new(),
             pending_interactions: Vec::new(),
             turn_complete: false,
+            stop_reason: None,
         }
     }
 
@@ -94,7 +99,20 @@ impl TurnState {
     pub fn apply(mut self, event: TurnEvent) -> Self {
         match event {
             TurnEvent::TextChunk(text) => {
-                self.items.push(ResponseItem::Text(text));
+                // Consolidate consecutive text chunks
+                if let Some(ResponseItem::Text(ref mut existing)) = self.items.last_mut() {
+                    existing.push_str(&text);
+                } else {
+                    self.items.push(ResponseItem::Text(text));
+                }
+            }
+            TurnEvent::ThoughtChunk(text) => {
+                // Consolidate consecutive thought chunks
+                if let Some(ResponseItem::Thought(ref mut existing)) = self.items.last_mut() {
+                    existing.push_str(&text);
+                } else {
+                    self.items.push(ResponseItem::Thought(text));
+                }
             }
             TurnEvent::ToolCall { id, call } => {
                 let idx = self.items.len();
@@ -142,8 +160,9 @@ impl TurnState {
                         response_tx: Arc::new(std::sync::Mutex::new(Some(response_tx))),
                     });
             }
-            TurnEvent::TurnComplete => {
+            TurnEvent::TurnComplete(reason) => {
                 self.turn_complete = true;
+                self.stop_reason = Some(reason);
             }
         }
         self

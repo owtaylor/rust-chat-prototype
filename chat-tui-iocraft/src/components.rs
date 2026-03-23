@@ -1,4 +1,6 @@
-use crate::turn_state::{CurrentInteraction, InteractionResponse, TurnEvent, TurnState};
+use crate::turn_state::{
+    CurrentInteraction, InteractionResponse, StopReason, TurnEvent, TurnState,
+};
 use crate::types::{
     Elicitation, ElicitationResponse, ResponseItem, ToolCall, ToolCallStatus, ToolCallStatusExt,
     ToolKindExt,
@@ -6,13 +8,57 @@ use crate::types::{
 use iocraft::prelude::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Default, Props)]
+pub struct SpinnerProps {
+    pub active: bool,
+    pub color: Option<Color>,
+}
+
+/// Animated braille spinner component. Renders a cycling braille character when
+/// `active` is true; renders nothing when inactive.
+#[component]
+pub fn Spinner(props: &SpinnerProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let mut frame = hooks.use_state(|| 0usize);
+    let active = props.active;
+
+    hooks.use_future(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
+        loop {
+            interval.tick().await;
+            if active {
+                frame.set((frame.get() + 1) % SPINNER_FRAMES.len());
+            }
+        }
+    });
+
+    let ch = if active {
+        SPINNER_FRAMES[frame.get() % SPINNER_FRAMES.len()]
+    } else {
+        ""
+    };
+    let color = props.color.unwrap_or(Color::Yellow);
+    element! {
+        Text(content: ch, color: color)
+    }
+}
+
 /// Render a single ResponseItem as an AnyElement, handling expanded/collapsed tool display.
-fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'static> {
+/// When `live` is true, uses animated Spinner for in-progress tools.
+fn render_response_item(item: &ResponseItem, expanded: bool, live: bool) -> AnyElement<'static> {
     match item {
         ResponseItem::Text(s) => element! {
             View {
                 Text(content: "Assistant> ", color: Color::Blue)
                 Text(content: s.clone())
+            }
+        }
+        .into_any(),
+        ResponseItem::Thought(s) => element! {
+            View {
+                Text(content: "Thinking> ", color: Color::DarkGrey)
+                Text(content: s.clone(), color: Color::DarkGrey)
             }
         }
         .into_any(),
@@ -22,34 +68,65 @@ fn render_response_item(item: &ResponseItem, expanded: bool) -> AnyElement<'stat
             status,
         } => {
             let icon = call.kind.icon();
-            let status_icon = status.icon();
-            let status_color = status.color();
             let is_failed = *status == ToolCallStatus::Failed;
+            let use_spinner = live && *status == ToolCallStatus::InProgress;
 
             if expanded {
                 let result_line = result.as_ref().map(|r| format!("result: {}", r));
 
-                element! {
-                    View(flex_direction: FlexDirection::Column) {
-                        View {
-                            Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
-                            Text(content: status_icon, color: status_color)
-                            #(is_failed.then(|| element! {
-                                Text(content: " [failed]", color: Color::Red)
+                if use_spinner {
+                    element! {
+                        View(flex_direction: FlexDirection::Column) {
+                            View {
+                                Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
+                                Spinner(active: true, color: Color::Yellow)
+                            }
+                            View(padding_left: 3) {
+                                Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
+                            }
+                            #(result_line.map(|r| element! {
+                                View(padding_left: 3) {
+                                    Text(content: r, color: Color::DarkGrey)
+                                }
                             }))
                         }
-                        View(padding_left: 3) {
-                            Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
-                        }
-                        #(result_line.map(|r| element! {
-                            View(padding_left: 3) {
-                                Text(content: r, color: Color::DarkGrey)
+                    }
+                    .into_any()
+                } else {
+                    let status_icon = status.icon();
+                    let status_color = status.color();
+                    element! {
+                        View(flex_direction: FlexDirection::Column) {
+                            View {
+                                Text(content: format!("{} {} ", icon, call.tool_name), color: Color::Yellow)
+                                Text(content: status_icon, color: status_color)
+                                #(is_failed.then(|| element! {
+                                    Text(content: " [failed]", color: Color::Red)
+                                }))
                             }
-                        }))
+                            View(padding_left: 3) {
+                                Text(content: format!("args: {}", call.arguments), color: Color::DarkGrey)
+                            }
+                            #(result_line.map(|r| element! {
+                                View(padding_left: 3) {
+                                    Text(content: r, color: Color::DarkGrey)
+                                }
+                            }))
+                        }
+                    }
+                    .into_any()
+                }
+            } else if use_spinner {
+                element! {
+                    View {
+                        Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
+                        Spinner(active: true, color: Color::Yellow)
                     }
                 }
                 .into_any()
             } else {
+                let status_icon = status.icon();
+                let status_color = status.color();
                 element! {
                     View {
                         Text(content: format!("{} {}(\u{2026}) ", icon, call.tool_name), color: Color::Yellow)
@@ -191,6 +268,8 @@ pub struct ChatTurnProps<'a> {
     pub expanded_out: Option<&'a mut bool>,
     /// Set to the turn's response items on exit.
     pub items_out: Option<&'a mut Option<Vec<ResponseItem>>>,
+    /// Set to the turn's stop reason on exit.
+    pub stop_reason_out: Option<&'a mut Option<StopReason>>,
 }
 
 /// Single long-lived component for an entire chat turn.
@@ -346,8 +425,12 @@ pub fn ChatTurn<'a>(
         if let Some(expanded_out) = props.expanded_out.as_mut() {
             **expanded_out = expanded.get();
         }
+        let state_snapshot = turn_state.read().clone();
         if let Some(items_out) = props.items_out.as_mut() {
-            **items_out = Some(turn_state.read().items.clone());
+            **items_out = Some(state_snapshot.items.clone());
+        }
+        if let Some(stop_reason_out) = props.stop_reason_out.as_mut() {
+            **stop_reason_out = state_snapshot.stop_reason;
         }
         system.exit();
         return element!(View);
@@ -379,7 +462,7 @@ pub fn ChatTurn<'a>(
         .iter()
         .enumerate()
         .filter(|(i, _)| Some(*i) != pending_tool_idx)
-        .map(|(_, item)| render_response_item(item, is_expanded))
+        .map(|(_, item)| render_response_item(item, is_expanded, true))
         .collect();
 
     match interaction {
@@ -445,10 +528,27 @@ pub fn ChatTurn<'a>(
             }
         }
         None if state_ref.turn_complete => {
-            // Post-turn: show items + input prompt
+            // Show non-normal stop reason indicator
+            let stop_indicator = state_ref
+                .stop_reason
+                .as_ref()
+                .and_then(|reason| match reason {
+                    StopReason::EndTurn => None,
+                    StopReason::MaxTokens => Some("[max tokens reached]"),
+                    StopReason::Refusal => Some("[refused]"),
+                    StopReason::Cancelled => Some("[cancelled]"),
+                    _ => Some("[stopped]"),
+                });
+
+            // Post-turn: show items + optional stop indicator + input prompt
             element! {
                 View(flex_direction: FlexDirection::Column, width: width) {
                     #(items_elements)
+                    #(stop_indicator.map(|text| element! {
+                        View {
+                            Text(content: text, color: Color::Yellow)
+                        }
+                    }))
                     View {
                         Text(content: "You> ", color: Color::Green)
                         View(flex_grow: 1.0) {

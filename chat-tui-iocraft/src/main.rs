@@ -1,7 +1,7 @@
 use chat_acp_agent::agent_client_protocol_schema::{
     ContentBlock, InitializeRequest, PermissionOptionKind, ProtocolVersion,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, ToolCallContent,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, ToolCallContent,
 };
 use chat_acp_agent::sacp::{self, Channel, ClientToAgent, Component, SessionMessage};
 use chat_acp_agent::MockAgent;
@@ -90,6 +90,7 @@ async fn main() {
                 let mut input_out: Option<String> = None;
                 let mut expanded_out = expanded;
                 let mut items_out: Option<Vec<ResponseItem>> = None;
+                let mut stop_reason_out: Option<StopReason> = None;
                 {
                     let mut event_rx_slot = Some(event_rx);
                     let writer = InterceptingWriter::new(history.clone());
@@ -101,6 +102,7 @@ async fn main() {
                             input_out: &mut input_out,
                             expanded_out: &mut expanded_out,
                             items_out: &mut items_out,
+                            stop_reason_out: &mut stop_reason_out,
                         )
                     };
                     let render = el.render_loop().stdout(writer);
@@ -128,7 +130,7 @@ async fn main() {
                 let items = items_out.unwrap_or_default();
 
                 // Freeze the response into scrollback
-                print_response(&items, expanded, &history);
+                print_response(&items, expanded, stop_reason_out.as_ref(), &history);
 
                 // Handle next input
                 let next_input = input_out.unwrap_or_default();
@@ -307,6 +309,11 @@ async fn bridge_session_to_events(
                                     let _ = tx.send(TurnEvent::TextChunk(t.text));
                                 }
                             }
+                            SessionUpdate::AgentThoughtChunk(chunk) => {
+                                if let ContentBlock::Text(t) = chunk.content {
+                                    let _ = tx.send(TurnEvent::ThoughtChunk(t.text));
+                                }
+                            }
                             SessionUpdate::ToolCall(tc) => {
                                 let id: Arc<str> = tc.tool_call_id.0.clone();
                                 let _ = tx.send(TurnEvent::ToolCall {
@@ -349,8 +356,8 @@ async fn bridge_session_to_events(
                     .await
                     .otherwise_ignore()?;
             }
-            SessionMessage::StopReason(_) => {
-                let _ = tx.send(TurnEvent::TurnComplete);
+            SessionMessage::StopReason(reason) => {
+                let _ = tx.send(TurnEvent::TurnComplete(reason));
                 break;
             }
             _ => {}
@@ -418,7 +425,12 @@ fn print_user_message(msg: &str, history: &History) {
 }
 
 /// Print a frozen assistant response, respecting the expansion state for tool calls.
-fn print_response(response: &[ResponseItem], expanded: bool, history: &History) {
+fn print_response(
+    response: &[ResponseItem],
+    expanded: bool,
+    stop_reason: Option<&StopReason>,
+    history: &History,
+) {
     for item in response {
         match item {
             ResponseItem::Text(s) => {
@@ -427,6 +439,17 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
                         View {
                             Text(content: "Assistant> ", color: Color::Blue)
                             Text(content: s.clone())
+                        }
+                    },
+                    history,
+                );
+            }
+            ResponseItem::Thought(s) => {
+                print_and_record(
+                    &mut element! {
+                        View {
+                            Text(content: "Thinking> ", color: Color::DarkGrey)
+                            Text(content: s.clone(), color: Color::DarkGrey)
                         }
                     },
                     history,
@@ -482,6 +505,27 @@ fn print_response(response: &[ResponseItem], expanded: bool, history: &History) 
             }
         }
     }
+    // Show non-normal stop reasons
+    if let Some(reason) = stop_reason {
+        let indicator = match reason {
+            StopReason::EndTurn => None,
+            StopReason::MaxTokens => Some("[max tokens reached]"),
+            StopReason::Refusal => Some("[refused]"),
+            StopReason::Cancelled => Some("[cancelled]"),
+            _ => Some("[stopped]"),
+        };
+        if let Some(text) = indicator {
+            print_and_record(
+                &mut element! {
+                    View {
+                        Text(content: text, color: Color::Yellow)
+                    }
+                },
+                history,
+            );
+        }
+    }
+
     // Record the spacing newline in history too
     println!();
     history.lock().unwrap().extend_from_slice(b"\n");

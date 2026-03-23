@@ -62,6 +62,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone)]
 pub enum ResponseItem {
     Text(String),
+    Thought(String),
     ToolUse {
         call: ToolCall,
         result: Option<String>,

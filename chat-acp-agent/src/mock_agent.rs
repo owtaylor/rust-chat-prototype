@@ -8,8 +8,8 @@ use agent_client_protocol_schema::{
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionId,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
-    SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
+    SessionUpdate, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields,
 };
 use sacp::{AgentToClient, ClientPeer, Component, JrConnectionCx, JrRequestCx, UntypedMessage};
 
@@ -18,6 +18,15 @@ use crate::mock_responses::{self, PlannedElicitation, PlannedItem};
 /// Extension method name for elicitation requests (without the `_` prefix that
 /// ACP adds automatically for extension methods).
 const ELICITATION_METHOD: &str = "_x-chat-prototype/elicitation";
+
+/// Delay between streaming word chunks (~30ms).
+const CHUNK_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// Delay before tool starts progressing
+const TOOL_INPUT_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Delay before tool status transitions for realism.
+const TOOL_EXECUTION_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A mock ACP agent that responds to prompts with canned text and tool calls.
 pub struct MockAgent;
@@ -83,21 +92,16 @@ async fn handle_prompt(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let planned = mock_responses::generate_planned_response(&user_text);
+    let response = mock_responses::generate_planned_response(&user_text);
     let mut tool_counter: u32 = 0;
 
-    for item in planned {
+    for item in response.items {
         match item {
             PlannedItem::Text(text) => {
-                cx.send_notification_to(
-                    ClientPeer,
-                    SessionNotification::new(
-                        session_id.clone(),
-                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(
-                            text,
-                        ))),
-                    ),
-                )?;
+                stream_text_chunks(&cx, session_id, &text, false).await?;
+            }
+            PlannedItem::Thought(text) => {
+                stream_text_chunks(&cx, session_id, &text, true).await?;
             }
             PlannedItem::ToolUse {
                 tool_name: _,
@@ -204,6 +208,9 @@ async fn handle_prompt(
                     }
                 }
 
+                // Small delay before transitioning to in-progress
+                tokio::time::sleep(TOOL_INPUT_DELAY).await;
+
                 // Update to in-progress
                 cx.send_notification_to(
                     ClientPeer,
@@ -215,6 +222,9 @@ async fn handle_prompt(
                         )),
                     ),
                 )?;
+
+                // Simulate tool execution time
+                tokio::time::sleep(TOOL_EXECUTION_DELAY).await;
 
                 // Send elicitation if configured
                 let (final_result, followup) = if let Some(elicitation) = elicitation {
@@ -240,22 +250,43 @@ async fn handle_prompt(
 
                 // Send elicitation-dependent follow-up text
                 if let Some(text) = followup {
-                    cx.send_notification_to(
-                        ClientPeer,
-                        SessionNotification::new(
-                            session_id.clone(),
-                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                ContentBlock::from(text),
-                            )),
-                        ),
-                    )?;
+                    stream_text_chunks(&cx, session_id, &text, false).await?;
                 }
             }
         }
     }
 
-    // Send prompt response with end_turn stop reason
-    request_cx.respond(PromptResponse::new(StopReason::EndTurn))
+    // Send prompt response with the planned stop reason
+    request_cx.respond(PromptResponse::new(response.stop_reason))
+}
+
+/// Stream text word-by-word as either AgentMessageChunk or AgentThoughtChunk.
+async fn stream_text_chunks(
+    cx: &JrConnectionCx<AgentToClient>,
+    session_id: &SessionId,
+    text: &str,
+    is_thought: bool,
+) -> Result<(), sacp::Error> {
+    let words: Vec<&str> = text.split_inclusive(char::is_whitespace).collect();
+    let chunks = if words.is_empty() {
+        vec![text.to_string()]
+    } else {
+        words.iter().map(|w| w.to_string()).collect()
+    };
+
+    for chunk in chunks {
+        let update = if is_thought {
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::from(chunk)))
+        } else {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::from(chunk)))
+        };
+        cx.send_notification_to(
+            ClientPeer,
+            SessionNotification::new(session_id.clone(), update),
+        )?;
+        tokio::time::sleep(CHUNK_DELAY).await;
+    }
+    Ok(())
 }
 
 /// Send an elicitation extension request and return (tool_result, follow_up_text).

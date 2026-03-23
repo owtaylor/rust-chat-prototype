@@ -139,15 +139,31 @@ ACP has no built-in elicitation. Uses custom extension method `_x-chat-prototype
   - [x] Reuses `ElicitationPrompt` component from Epic 1
 - [x] All Epic 1 components now wired up — no dead code warnings
 
-### Phase 5: Streaming and Polish
+### Phase 5: Streaming and Polish (COMPLETE)
 
 **Goal**: Take advantage of ACP's streaming model for realistic display.
 
-- [ ] Agent sends `AgentMessageChunk` updates incrementally (simulated delays)
-- [ ] Frontend renders arriving text progressively
-- [ ] `AgentThoughtChunk` support (display thinking/reasoning separately)
-- [ ] Tool call status transitions animate inline (pending → in_progress → completed)
-- [ ] Proper handling of `StopReason` variants (end_turn, tool_use, max_tokens)
+- [x] Agent sends `AgentMessageChunk` updates incrementally (word-by-word with ~30ms delay)
+  - [x] `stream_text_chunks()` splits on whitespace boundaries, sends each as separate chunk
+  - [x] `TurnState::apply` consolidates consecutive `TextChunk`s by appending to last `ResponseItem::Text`
+- [x] Tool call status transitions with realistic delays
+  - [x] `TOOL_INPUT_DELAY` (200ms) before Pending → InProgress
+  - [x] `TOOL_EXECUTION_DELAY` (500ms) simulating tool work before InProgress → Completed
+- [x] `AgentThoughtChunk` support (display thinking/reasoning separately)
+  - [x] `PlannedItem::Thought` variant; "think" keyword trigger; thoughts added to "refactor"/"fix" flow
+  - [x] Agent sends `SessionUpdate::AgentThoughtChunk` with word-by-word streaming
+  - [x] `ResponseItem::Thought` + `TurnEvent::ThoughtChunk` with consolidation
+  - [x] Rendered with dimmed "Thinking>" prefix in both live and frozen output
+- [x] Animated spinner for in-progress tools
+  - [x] `Spinner` iocraft component with braille frames cycling at 80ms
+  - [x] Replaces static hourglass icon during `InProgress` status in live rendering
+  - [x] Frozen output uses static icons (no spinner in scrollback)
+- [x] Proper handling of `StopReason` variants
+  - [x] `TurnEvent::TurnComplete` carries `StopReason`; `TurnState` tracks `stop_reason`
+  - [x] `PlannedResponse` struct wraps items + stop_reason (defaults to `EndTurn`)
+  - [x] "maxed" keyword triggers `StopReason::MaxTokens`
+  - [x] Non-normal stop reasons display colored indicators (`[max tokens reached]`, `[refused]`, etc.)
+  - [x] "help" response updated to list new keywords ("think", "maxed")
 
 **Success Criteria**: Responses stream naturally, tool status updates in real-time.
 
